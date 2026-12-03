@@ -126,41 +126,52 @@ function wrap(p,id){
   seq=(seq+1)&0xff;
   b.set([0x00,seq,0x80,0x00,(n>>8)&0xff,n&0xff,(n+1)&0xff,id]);b.set(p,8);return b;
 }
-function send(payload,id=cmdId){
-  const pkt=wrap(Uint8Array.from(payload),id);
-  busy=busy.then(async()=>{
-    if(!wr){log('not connected, skipped '+hex(pkt));return}
+// Write queue: one write at a time, a timeout so a dead link can't jam it,
+// and state commands coalesce so slider drags send only the latest value.
+const q=[];let pumping=false;
+const withTimeout=(p,ms)=>Promise.race([p,new Promise((_,r)=>setTimeout(()=>r(new Error('write timed out')),ms))]);
+function send(payload,id=cmdId,key=null){
+  const item={payload:Uint8Array.from(payload),id,key};
+  if(key){const i=q.findIndex(x=>x.key===key);if(i>=0){q[i]=item;return}}
+  q.push(item);pump();
+}
+async function pump(){
+  if(pumping)return;pumping=true;
+  while(q.length){
+    const it=q.shift();
+    if(!wr){log('not connected, dropped command');q.length=0;break}
+    const pkt=wrap(it.payload,it.id);
     try{
-      if(wr.properties.writeWithoutResponse) await wr.writeValueWithoutResponse(pkt);
-      else await wr.writeValue(pkt);
+      await withTimeout(wr.properties.writeWithoutResponse?wr.writeValueWithoutResponse(pkt):wr.writeValue(pkt),2000);
       log('→ '+hex(pkt));
     }catch(e){log('write failed: '+errText(e))}
-  });
-  return busy;
+    await new Promise(r=>setTimeout(r,60));
+  }
+  pumping=false;
 }
 const cks=a=>a.reduce((s,x)=>s+x,0)&0xff;
 const packHS=(h,s)=>{const v=((Math.round(h)%360)<<7)|Math.max(0,Math.min(100,Math.round(s)));return[(v>>8)&0xff,v&0xff]};
 
 // ---- commands (segment family, product 0xAA / Symphony_Line) ----
-function power(on){const p=[0x3B,on?0x23:0x24,0,0,0,0,0,0,0,0x32,0,0];p.push(cks(p));return send(p)}
+function power(on){const p=[0x3B,on?0x23:0x24,0,0,0,0,0,0,0,0x32,0,0];p.push(cks(p));return send(p,cmdId,'power')}
 function colorEntries(list){ // list of [h,s] ; fills 20 entries
   const n=20,p=[0xE1,0x03,0x00,n,0x00,0x00,n];
   for(let i=0;i<n;i++){const [h,s]=list[i%list.length];p.push(0xA1,...packHS(h,s),st.bri)}
-  return send(p);
+  return send(p,cmdId,'state');
 }
-function white(){return send([0xE0,0x01,0x00,0xB1,0,0,0,0,st.bri,0,0,0x14,0,0],0x0A)}
+function white(){return send([0xE0,0x01,0x00,0xB1,0,0,0,0,st.bri,0,0,0x14,0,0],0x0A,'state')}
 function scene(id){
   const s=DATA.scenes[id];
   const p=[0xE1,0x01,0x00,st.bri,s.perform_mode,s.other_mode,+st.dir||s.direction,s.density??100,+$('spd').value,0x00,0xA1,0,0,0,s.palette.length];
   for(const [a,b,c] of s.palette)p.push(0xA1,a,b,c);
-  return send(p);
+  return send(p,cmdId,'state');
 }
 function music(m){
   const p=new Array(54).fill(0);
   const base='e1 05 01 64 08 00 00 64 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a1 00 00 00 06 a1 00 64 64 a1 96 64 64 a1 78 64 64 a1 5a 64 64 a1 3c 64 64 a1 1e 64 64'.split(' ').map(x=>parseInt(x,16));
   base.forEach((v,i)=>p[i]=v);
   p[3]=st.bri;p[4]=m;p[7]=+$('sens').value;
-  return send(p,0x0A);
+  return send(p,0x0A,'state');
 }
 function reapply(){
   if(st.mode==='color')colorEntries([[st.hue,st.sat]]);
@@ -174,48 +185,59 @@ function reapply(){
 // ---- connection ----
 const errText=e=>{if(!e)return 'unknown error';if(typeof e==='string')return e;return [e.name,e.message].filter(Boolean).join(': ')||(()=>{try{return JSON.stringify(e)}catch(_){return String(e)}})()};
 async function pick(opts,label){log('requestDevice ('+label+')');return navigator.bluetooth.requestDevice(opts)}
+let linking=null, retry=0, retryTimer=null, listened=new WeakSet();
 async function connect(showAll){
   if(!navigator.bluetooth){$('nobt').style.display='block';status('Bluetooth not available in this browser');return}
   const all={acceptAllDevices:true,optionalServices:[SVC]};
   const tries=showAll?[[all,'all devices']]:[
     [{filters:[{namePrefix:'IOTB'},{namePrefix:'LEDnet'},{namePrefix:'IOTWF'}],optionalServices:[SVC]},'name filter'],
     [all,'all devices']];
-  let lastErr=null;
+  let lastErr=null,picked=null;
   for(const [o,label] of tries){
-    try{dev=await pick(o,label);break}
-    catch(e){lastErr=e;log(label+' failed: '+errText(e));
-      if(/cancel/i.test(errText(e)))break; dev=null}
+    try{picked=await pick(o,label);break}
+    catch(e){lastErr=e;log(label+' failed: '+errText(e));if(/cancel/i.test(errText(e)))break}
   }
-  if(!dev){status('Connect failed: '+errText(lastErr));return}
-  try{
-    dev.addEventListener('gattserverdisconnected',onDisc);
-    await gattUp();
-  }catch(e){status('Connected to picker but GATT failed: '+errText(e));log('gatt error: '+errText(e))}
+  if(!picked){status('Connect failed: '+errText(lastErr));return}
+  if(dev&&dev!==picked&&dev.gatt.connected){userOff=true;dev.gatt.disconnect()}
+  dev=picked;userOff=false;retry=0;
+  if(!listened.has(dev)){dev.addEventListener('gattserverdisconnected',onDisc);listened.add(dev)}
+  link().catch(e=>{status('Could not connect: '+errText(e)+' — tap Connect');log('gatt error: '+errText(e))});
 }
-async function gattUp(){
-  status('Connecting to '+(dev.name||'device')+'…');
-  const srv=await dev.gatt.connect();
-  const svc=await srv.getPrimaryService(SVC);
-  wr=await svc.getCharacteristic(WR);
-  const nt=await svc.getCharacteristic(NT);
-  nt.addEventListener('characteristicvaluechanged',e=>{
-    const b=new Uint8Array(e.target.value.buffer);let t='← '+hex(b);
-    const body=b.slice(8);if(body[0]===0x7b){try{t+='\n   '+new TextDecoder().decode(body)}catch(_){}}
-    log(t);
-  });
-  await nt.startNotifications();
-  status('Connected: '+(dev.name||dev.id),true);
-  log('connected '+(dev.name||'')+' writeNoResp='+wr.properties.writeWithoutResponse);
-  $('conn').textContent='Disconnect';
-  send([0xEA,0x81,0x8A,0x8B],0x0A); // state query
-  clearInterval(window.__ka);window.__ka=setInterval(()=>{if(wr&&!document.hidden)send([0xEA,0x81,0x8A,0x8B],0x0A)},20000);
+function link(){ // single-flight: never run two connects at once
+  if(linking)return linking;
+  linking=(async()=>{
+    status('Connecting to '+(dev.name||'device')+'…');
+    const srv=dev.gatt.connected?dev.gatt:await withTimeout(dev.gatt.connect(),10000);
+    const svc=await srv.getPrimaryService(SVC);
+    const w=await svc.getCharacteristic(WR);
+    const nt=await svc.getCharacteristic(NT);
+    if(!listened.has(nt)){nt.addEventListener('characteristicvaluechanged',onNote);listened.add(nt)}
+    await nt.startNotifications();
+    wr=w;retry=0;
+    status('Connected: '+(dev.name||dev.id),true);
+    log('connected '+(dev.name||''));
+    $('conn').textContent='Disconnect';
+  })().finally(()=>{linking=null});
+  return linking;
 }
-async function onDisc(){
-  wr=null;$('conn').textContent='Connect';status('Disconnected');log('disconnected');
-  if(userOff||!dev)return;
-  status('Reconnecting…');for(let i=0;i<5;i++){await new Promise(r=>setTimeout(r,800*(i+1)));if(wr)return;try{await gattUp();return}catch(e){log('reconnect failed: '+errText(e))}}
+function onNote(e){
+  const b=new Uint8Array(e.target.value.buffer);let t='← '+hex(b);
+  const body=b.slice(8);if(body[0]===0x7b){try{t+='\n   '+new TextDecoder().decode(body)}catch(_){}}
+  log(t);
 }
-$('conn').onclick=()=>{if(wr&&dev){userOff=true;dev.gatt.disconnect()}else{userOff=false;connect(false)}};
+function onDisc(){
+  wr=null;q.length=0;$('conn').textContent='Connect';log('disconnected');
+  if(userOff||!dev){status('Disconnected');return}
+  scheduleRetry();
+}
+function scheduleRetry(){
+  clearTimeout(retryTimer);
+  if(retry>=4){status('Lost connection — tap Connect');return}
+  const wait=[1000,2000,4000,8000][retry++];
+  status('Reconnecting… (try '+retry+' of 4)');
+  retryTimer=setTimeout(()=>{if(wr||userOff)return;link().catch(e=>{log('reconnect failed: '+errText(e));if(!wr)scheduleRetry()})},wait);
+}
+$('conn').onclick=()=>{if(wr&&dev){userOff=true;clearTimeout(retryTimer);dev.gatt.disconnect()}else if(dev&&!linking){userOff=false;retry=0;link().catch(()=>connect(false))}else if(!linking)connect(false)};
 $('showall').onclick=()=>{userOff=false;connect(true)};
 
 // ---- UI ----
@@ -263,7 +285,7 @@ $('c0b').onclick=()=>setId(0x0B);$('c0a').onclick=()=>setId(0x0A);setId(0x0B);
 $('rawgo').onclick=()=>{const b=$('raw').value.trim().split(/[\s,]+/).filter(Boolean).map(x=>parseInt(x,16));if(b.length&&b.every(x=>x>=0&&x<256))send(b);else log('bad hex')};
 $('copy').onclick=()=>navigator.clipboard?.writeText($('log').textContent).then(()=>log('log copied'),()=>log('copy failed'));
 
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dev&&!wr&&!userOff)gattUp().catch(e=>log('resume reconnect failed: '+errText(e)))});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dev&&!wr&&!userOff&&!linking){retry=0;scheduleRetry()}});
 if(!navigator.bluetooth)$('nobt').style.display='block';
 drawColor();drawPat();drawScenes();drawMusic();
 }
