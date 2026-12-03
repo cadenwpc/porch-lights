@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Porch Lights</title>
+<style>
+:root{--bg:#0d0f14;--card:#171a22;--line:#262a35;--ink:#eef0f5;--mute:#8b90a0;--acc:#ffb547;--on:#3ddc84;--off:#ff5a5f}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 calc(env(safe-area-inset-bottom) + 24px)}
+header{display:flex;align-items:center;gap:12px;padding:16px 18px 8px}
+h1{font-size:24px;margin:0;flex:1}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--off);flex:none}
+.dot.ok{background:var(--on)}
+#status{color:var(--mute);font-size:14px;padding:0 18px 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;margin:12px 14px;padding:16px}
+.card h2{font-size:15px;font-weight:600;margin:0 0 12px;color:var(--mute)}
+button{font:inherit;color:var(--ink);background:#232733;border:1px solid var(--line);border-radius:12px;min-height:46px;padding:0 14px;cursor:pointer}
+button:active{transform:scale(.97)}
+button.pri{background:var(--acc);color:#1a1205;border:0;font-weight:600}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1}
+.pw{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pw button{min-height:64px;font-size:18px;font-weight:600}
+#on{background:#173d27;border-color:#24603c}#off{background:#3d1719;border-color:#602428}
+label{display:block;font-size:14px;color:var(--mute);margin:14px 0 4px}
+label span{float:right;color:var(--ink)}
+input[type=range]{width:100%;height:34px;accent-color:var(--acc)}
+#hue{-webkit-appearance:none;appearance:none;height:28px;border-radius:14px;background:linear-gradient(90deg,red,#ff0,lime,cyan,blue,#f0f,red)}
+#hue::-webkit-slider-thumb{-webkit-appearance:none;width:30px;height:30px;border-radius:50%;background:#fff;border:3px solid #000}
+.sw{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-top:12px}
+.sw button{min-height:44px;border-radius:50%;aspect-ratio:1;padding:0;border:2px solid #0004}
+#preview{height:40px;border-radius:12px;margin-top:6px}
+.pat{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.pat span{width:34px;height:34px;border-radius:8px;border:2px solid #fff3;position:relative}
+.list{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-height:340px;overflow-y:auto;margin-top:10px}
+.list button{min-height:48px;font-size:14px;text-align:left;line-height:1.2}
+.list button.sel{border-color:var(--acc);color:var(--acc)}
+input[type=search],input[type=text]{width:100%;font:16px ui-monospace,monospace;background:#0d0f14;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px}
+#log{font:12px/1.4 ui-monospace,monospace;color:#a9b0c0;background:#0b0c10;border-radius:10px;padding:10px;height:200px;overflow:auto;white-space:pre-wrap;margin-top:10px}
+details summary{cursor:pointer;color:var(--mute);font-size:15px}
+.hint{color:var(--mute);font-size:13px;margin:8px 0 0}
+.tabs{display:flex;gap:6px;margin:0 14px;position:sticky;top:0;background:var(--bg);padding:8px 0;z-index:2}
+.tabs button{flex:1;min-height:40px;font-size:14px}
+.tabs button.act{background:var(--acc);color:#1a1205;border:0;font-weight:600}
+.pane{display:none}.pane.act{display:block}
+#nobt{display:none;background:#3d2a12;border-color:#6b4a1c}
+</style>
+</head>
+<body>
+<header><div class="dot" id="dot"></div><h1>Porch Lights</h1><button class="pri" id="conn">Connect</button></header>
+<div id="status">Not connected</div>
+
+<div class="card" id="nobt"><b>Bluetooth isn't available in this browser.</b><p class="hint">On iPhone, open this page in the free <b>Bluefy</b> browser (Safari doesn't support Web Bluetooth). Close the SurpLife app first — the lights accept one connection at a time.</p></div>
+
+<div class="card">
+  <div class="pw"><button id="on">On</button><button id="off">Off</button></div>
+  <label>Brightness <span id="bv">100%</span></label>
+  <input type="range" id="bri" min="1" max="100" value="100">
+</div>
+
+<div class="tabs">
+  <button data-t="color" class="act">Color</button><button data-t="pattern">Pattern</button><button data-t="scenes">Scenes</button><button data-t="music">Music</button>
+</div>
+
+<div class="pane act" id="p-color"><div class="card">
+  <div id="preview"></div>
+  <label>Hue <span id="hv">30°</span></label><input type="range" id="hue" min="0" max="359" value="30">
+  <label>Saturation <span id="sv">100%</span></label><input type="range" id="sat" min="0" max="100" value="100">
+  <div class="sw" id="swatches"></div>
+  <div class="row" style="margin-top:12px"><button id="white">Warm white</button></div>
+  <p class="hint">Warm white uses the dedicated white LEDs.</p>
+</div></div>
+
+<div class="pane" id="p-pattern"><div class="card">
+  <h2>Repeating pattern along the roofline</h2>
+  <div class="pat" id="pat"></div>
+  <div class="row"><button id="padd">Add current color</button><button id="pclr">Clear</button></div>
+  <div class="row" style="margin-top:10px" id="presets"></div>
+  <button class="pri" id="psend" style="width:100%;margin-top:12px">Apply pattern</button>
+  <p class="hint">Up to 20 blocks; the colors repeat to fill all 20. Pick a color on the Color tab, then tap “Add”.</p>
+</div></div>
+
+<div class="pane" id="p-scenes"><div class="card">
+  <label>Speed <span id="spv">50</span></label><input type="range" id="spd" min="1" max="100" value="50">
+  <input type="search" id="q" placeholder="Search scenes (e.g. Christmas)" style="margin-top:8px">
+  <div class="list" id="scenes"></div>
+</div></div>
+
+<div class="pane" id="p-music"><div class="card">
+  <label>Mic sensitivity <span id="snv">80</span></label><input type="range" id="sens" min="1" max="100" value="80">
+  <div class="list" id="music"></div>
+  <p class="hint">Uses the microphone in the light controller, not your phone.</p>
+</div></div>
+
+<div class="card"><details><summary>Troubleshooting &amp; raw commands</summary>
+  <label>Command ID for state commands</label>
+  <div class="row"><button id="c0b">0x0B (default)</button><button id="c0a">0x0A</button></div>
+  <p class="hint">If buttons do nothing but the log shows writes succeeding, switch this and try again.</p>
+  <label>Send raw payload (hex, transport header added)</label>
+  <div class="row"><input type="text" id="raw" placeholder="71 23"><button id="rawgo" style="flex:none">Send</button></div>
+  <div class="row" style="margin-top:10px"><button id="showall">Connect (show all devices)</button><button id="copy">Copy log</button></div>
+  <div id="log"></div>
+</details></div>
+
+<script>
+{
+const DATA={"scenes":{"1":{"perform_mode":1,"other_mode":0,"direction":1,"palette":[[88,222,97],[60,100,100],[104,228,100],[150,100,100]],"name":"Game"},"2":{"perform_mode":3,"other_mode":0,"direction":1,"palette":[[12,100,100],[30,100,100],[90,100,100],[108,228,100],[150,100,100]],"name":"Party"},"3":{"perform_mode":20,"other_mode":0,"direction":1,"palette":[[80,100,100],[93,100,100],[135,100,100]],"name":"Trend"},"4":{"perform_mode":5,"other_mode":0,"direction":1,"palette":[[133,100,100],[150,228,80],[107,216,100],[89,228,100]],"name":"Sports"},"5":{"perform_mode":2,"other_mode":2,"direction":1,"palette":[[0,100,100],[15,100,100],[30,100,100],[60,100,100],[90,100,100],[120,100,100],[136,228,100]],"name":"Holiday"},"6":{"perform_mode":9,"other_mode":0,"direction":1,"palette":[[28,228,100],[154,99,100],[170,100,100],[100,228,100]],"name":"Dating"},"7":{"perform_mode":2,"other_mode":0,"direction":1,"palette":[[70,227,100],[101,228,100]],"name":"Meditation"},"8":{"perform_mode":3,"other_mode":0,"direction":1,"palette":[[90,55,100],[0,0,100]],"name":"Work"},"9":{"perform_mode":8,"other_mode":0,"direction":1,"palette":[[0,100,100],[15,228,100],[30,100,100]],"name":"Birthday"},"10":{"perform_mode":6,"other_mode":0,"direction":1,"palette":[[28,100,100],[19,100,100],[168,100,100]],"name":"Dinner"},"11":{"perform_mode":3,"other_mode":0,"direction":1,"palette":[[90,228,100],[103,100,100],[99,172,100]],"name":"Iceland Blue"},"12":{"perform_mode":6,"other_mode":0,"direction":1,"palette":[[92,228,100],[76,228,100]],"name":"Glacier Express"},"13":{"perform_mode":12,"other_mode":1,"direction":1,"palette":[[103,228,100],[130,228,100]],"name":"Firefly Night"},"14":{"perform_mode":9,"other_mode":0,"direction":1,"palette":[[60,228,100],[45,100,100]],"name":"Green Grass"},"15":{"perform_mode":2,"other_mode":0,"direction":1,"palette":[[112,228,100],[95,228,100],[71,228,100]],"name":"Northern Lights"},"16":{"perform_mode":18,"other_mode":1,"direction":1,"palette":[[34,100,100],[9,228,100],[93,228,100],[140,100,100],[0,0,100]],"name":"Dream Meteor"},"17":{"perform_mode":22,"other_mode":0,"direction":1,"palette":[[100,100,100],[79,100,100],[60,228,100]],"name":"Early Spring"},"18":{"perform_mode":22,"other_mode":0,"direction":1,"palette":[[16,226,100],[30,100,100],[1,100,100]],"name":"Late Autumn"},"19":{"perform_mode":20,"other_mode":0,"direction":2,"palette":[[24,228,100],[3,227,100],[162,100,100],[134,228,100]],"name":"Midnight City"},"20":{"perform_mode":19,"other_mode":0,"direction":1,"palette":[[29,227,100],[16,95,100],[0,100,100]],"name":"Volcanic Eruption"},"21":{"perform_mode":13,"other_mode":2,"direction":1,"palette":[[30,100,100],[0,0,100]],"name":"Starry Night Sky"},"22":{"perform_mode":11,"other_mode":0,"direction":1,"palette":[[0,0,100],[100,100,100]],"name":"Lightning And Thunder"},"23":{"perform_mode":17,"other_mode":1,"direction":1,"palette":[[26,100,100],[0,0,100]],"name":"Meteor Shower"},"24":{"perform_mode":16,"other_mode":0,"direction":1,"palette":[[0,100,100],[30,100,100],[60,100,100],[90,100,100],[148,100,100],[0,0,100]],"name":"Dream Fireworks"},"25":{"perform_mode":3,"other_mode":0,"direction":1,"palette":[[0,100,100],[25,228,100],[59,228,100],[102,228,100],[133,100,100]],"name":"Christmas 1"},"26":{"perform_mode":102,"other_mode":0,"direction":1,"palette":[[0,100,100],[0,0,100],[60,100,100],[0,0,100]],"name":"Christmas 2"},"27":{"perform_mode":21,"other_mode":0,"direction":1,"palette":[[89,228,100],[67,100,100],[11,228,100],[134,228,100],[121,228,100]],"name":"Halloween 1"},"28":{"perform_mode":101,"other_mode":0,"direction":1,"palette":[[0,100,100],[12,100,100],[124,228,100],[69,228,100]],"name":"Halloween 2"},"29":{"perform_mode":8,"other_mode":0,"direction":1,"palette":[[170,100,100],[145,228,100]],"name":"Valentines Day"},"30":{"perform_mode":6,"other_mode":0,"direction":1,"palette":[[29,228,100],[13,228,100],[97,228,100],[139,228,100]],"name":"Thanksgiving"},"31":{"perform_mode":2,"other_mode":0,"direction":1,"palette":[[160,100,100],[164,21,100],[136,228,100]],"name":"Mothers Day"},"32":{"perform_mode":9,"other_mode":0,"direction":1,"palette":[[82,228,100],[57,228,100],[40,100,100]],"name":"Forest Day"},"33":{"perform_mode":10,"other_mode":0,"direction":1,"palette":[[104,100,100],[94,228,100]],"name":"Fathers Day"},"34":{"perform_mode":3,"other_mode":0,"direction":1,"palette":[[0,100,100],[30,100,100],[157,100,100]],"name":"New Year"},"35":{"perform_mode":7,"other_mode":0,"direction":1,"palette":[[7,100,100],[7,100,100],[32,228,100],[32,228,100],[67,100,100],[67,100,100],[101,228,100],[101,228,100]],"name":"Childrens Day"},"36":{"perform_mode":6,"other_mode":0,"direction":1,"palette":[[60,228,100],[20,100,100],[0,100,100],[142,100,100],[108,228,100]],"name":"Easter"},"37":{"perform_mode":9,"other_mode":0,"direction":1,"palette":[[68,100,100],[87,228,80],[30,224,100]],"name":"Summer Idyll"},"38":{"perform_mode":1,"other_mode":0,"direction":1,"palette":[[144,223,100],[159,220,100],[108,100,100],[99,100,100]],"name":"Sea Dream"},"39":{"perform_mode":15,"other_mode":0,"direction":1,"palette":[[162,228,100],[0,100,100],[139,228,100]],"name":"Love And Dreams"},"40":{"perform_mode":10,"other_mode":0,"direction":1,"palette":[[47,100,100],[26,228,100],[13,228,100]],"name":"Spring Fishing"},"41":{"perform_mode":15,"other_mode":0,"direction":1,"palette":[[14,100,100],[34,100,100],[80,100,100],[117,228,100],[145,100,100]],"name":"Neon World"},"42":{"perform_mode":10,"other_mode":0,"direction":1,"palette":[[28,100,100],[13,228,100],[166,228,100],[147,100,100],[138,100,100]],"name":"Dreamland"},"43":{"perform_mode":6,"other_mode":0,"direction":1,"palette":[[35,100,100],[35,100,100],[63,228,100],[63,228,100],[63,228,100],[91,228,100],[91,228,100],[91,228,100]],"name":"Summer Wind"},"44":{"perform_mode":18,"other_mode":0,"direction":1,"palette":[[135,228,100],[154,228,100],[93,228,100],[110,100,100]],"name":"Planet Journey"},"45":{"perform_mode":14,"other_mode":0,"direction":1,"palette":[[0,100,100],[115,228,100]],"name":"Warning"},"46":{"perform_mode":4,"other_mode":1,"direction":1,"palette":[[0,100,100],[115,228,100]],"name":"Color Collision"},"47":{"perform_mode":102,"other_mode":0,"direction":1,"palette":[[11,95,100],[11,82,100],[18,82,100]],"name":"Coffee Around"},"48":{"perform_mode":6,"other_mode":0,"direction":1,"palette":[[0,100,100],[19,228,100],[30,100,100],[60,100,100],[120,100,100],[105,100,100],[136,228,100]],"name":"Alice In Wonderland"},"49":{"perform_mode":8,"other_mode":0,"direction":1,"palette":[[0,100,100],[19,228,100],[30,100,100],[60,100,100],[120,100,100],[105,100,100],[136,228,100]],"name":"Disneyland"},"50":{"perform_mode":18,"other_mode":0,"direction":4,"palette":[[120,100,100],[120,90,100],[120,80,100],[120,70,100],[15,100,100],[15,90,100],[15,80,100]],"name":"Star Of Ocean"},"51":{"perform_mode":4,"other_mode":0,"direction":1,"palette":[[0,0,100],[15,50,100],[14,188,100],[15,70,100],[15,80,100],[15,90,100],[15,100,100],[12,100,100]],"name":"Lighting Ceremony"},"52":{"perform_mode":101,"other_mode":0,"direction":1,"palette":[[0,0,100],[0,0,65],[0,0,10],[0,0,12],[0,0,0],[0,0,0],[0,0,0],[0,0,21]],"name":"Angel"},"53":{"perform_mode":101,"other_mode":0,"direction":1,"palette":[[11,96,100],[34,95,79]],"name":"Sunshine"},"54":{"perform_mode":12,"other_mode":0,"direction":1,"palette":[[0,0,100],[0,0,0],[0,0,100],[0,0,0],[0,0,0]],"name":"Starlit Sky"},"55":{"perform_mode":2,"other_mode":0,"direction":6,"palette":[[10,222,100],[104,208,21],[10,222,100],[104,208,21],[104,208,21],[10,222,100],[10,222,100]],"name":"Turkey Party"},"56":{"perform_mode":11,"other_mode":0,"direction":1,"palette":[[165,100,100],[135,100,100],[10,223,100],[170,81,100],[10,223,100],[150,100,100]],"name":"Pitchfork Music 1"},"57":{"perform_mode":11,"other_mode":0,"direction":1,"density":15,"palette":[[0,100,100],[0,0,100],[11,95,100],[45,100,100]],"name":"Pitchfork Music 2"},"58":{"perform_mode":1,"other_mode":0,"direction":1,"palette":[[60,100,100],[56,50,100],[0,0,100],[60,100,100],[56,80,100],[56,60,100]],"name":"St Patricks Day"},"59":{"perform_mode":20,"other_mode":0,"direction":1,"palette":[[8,228,100],[8,87,100],[9,228,100],[10,228,100]],"name":"Pancake Day"},"60":{"perform_mode":8,"other_mode":0,"direction":1,"palette":[[0,100,100],[19,228,100],[30,100,100],[60,100,100],[120,100,100],[105,100,100],[136,228,100]],"name":"Carnival"},"61":{"perform_mode":101,"other_mode":0,"direction":1,"palette":[[11,95,100],[0,0,0],[11,95,100],[0,0,0],[11,95,100],[0,0,0],[11,95,100],[0,0,0]],"name":"Pumpkin Festival"},"62":{"perform_mode":15,"other_mode":1,"direction":1,"palette":[[0,100,100],[120,100,100],[0,0,100],[0,100,100],[30,100,100]],"name":"Puppet Festival"},"63":{"perform_mode":102,"other_mode":0,"direction":1,"palette":[[60,100,100],[135,100,100],[30,100,100],[11,228,100]],"name":"Easter Eggs"},"64":{"perform_mode":6,"other_mode":0,"direction":1,"palette":[[0,100,100],[30,100,100],[0,100,100],[30,100,100],[0,100,100],[30,100,100],[0,100,100],[30,100,100]],"name":"Candy Cane"},"65":{"perform_mode":7,"other_mode":0,"direction":1,"palette":[[0,100,100],[0,0,100],[0,0,0],[120,100,100]],"name":"Carnival Day"},"66":{"perform_mode":3,"other_mode":0,"direction":1,"palette":[[0,100,100],[30,100,100],[0,100,100],[0,100,100],[30,100,100]],"name":"The Spring Festival"},"67":{"perform_mode":101,"other_mode":0,"direction":1,"palette":[[10,222,65],[9,92,50],[11,77,56]],"name":"Go Home"},"68":{"perform_mode":3,"other_mode":0,"direction":1,"palette":[[0,0,5],[0,0,7],[0,0,5],[105,90,12],[105,90,12],[0,0,5],[0,0,8],[0,0,5]],"name":"Inverted Image"},"69":{"perform_mode":22,"other_mode":0,"direction":1,"palette":[[14,96,92],[120,9,56],[120,9,56],[120,9,56],[120,9,56],[14,96,92],[14,96,92],[120,9,56]],"name":"City Noise"},"70":{"perform_mode":101,"other_mode":0,"direction":1,"palette":[[10,100,74],[0,0,36],[0,0,36]],"name":"Coffee Time"},"71":{"perform_mode":13,"other_mode":0,"direction":1,"palette":[[11,95,100]],"name":"Tipsy"},"72":{"perform_mode":101,"other_mode":0,"direction":1,"palette":[[8,85,10]],"name":"Secret Corner"},"73":{"perform_mode":16,"other_mode":0,"direction":1,"palette":[[30,100,100],[11,95,100]],"name":"Fireworks On Earth"},"74":{"perform_mode":19,"other_mode":0,"direction":1,"palette":[[11,95,100]],"name":"Visual Feast"},"75":{"perform_mode":102,"other_mode":0,"direction":1,"palette":[[0,0,100]],"name":"Wall Lamp"},"76":{"perform_mode":21,"other_mode":0,"direction":1,"palette":[[11,95,100],[0,0,100]],"name":"Market"},"77":{"perform_mode":1,"other_mode":0,"direction":1,"palette":[[11,95,100],[0,0,0],[11,95,100],[0,0,0]],"name":"Graffiti Wall"}},"music":{"1":"Spectrum","2":"Lamp Star Burst","3":"Spectrum Rebound","4":"Spectrum Launch","5":"Star Burst","6":"Stroboscopic","7":"Start Flash","8":"Specific Flash","9":"Brightness Change","10":"Drums","11":"Flicker","12":"Music Water","13":"Segmented Flash","14":"Change Color","15":"Meteor Fireworks","16":"Gradient Meteor Fireworks","17":"Bridge Fireworks","18":"Monkey Fireworks","19":"Colorful Flashes","20":"Static Colorful Strobe","21":"Colorful Twinkling Stars","22":"Flowing Color Strobe","23":"Flowing Between","24":"Single Color Flashes","25":"Flowing Color Strobe Fixed","26":"Colorful Twinkling Stars Fixed"}};
+const SVC=0xffff, WR='0000ff01-0000-1000-8000-00805f9b34fb', NT='0000ff02-0000-1000-8000-00805f9b34fb';
+const $=id=>document.getElementById(id);
+let dev=null, wr=null, seq=0, cmdId=0x0B, busy=Promise.resolve(), userOff=false;
+const st={mode:'color',hue:30,sat:100,bri:100,scene:null,music:null,pattern:[]};
+try{Object.assign(st,JSON.parse(localStorage.getItem('pl')||'{}'))}catch(e){}
+const save=()=>{try{localStorage.setItem('pl',JSON.stringify(st))}catch(e){}};
+
+const hex=b=>[...b].map(x=>x.toString(16).padStart(2,'0')).join(' ');
+function log(m){const l=$('log');l.textContent+=new Date().toLocaleTimeString()+'  '+m+'\n';l.scrollTop=l.scrollHeight}
+function status(m,ok){$('status').textContent=m;$('dot').classList.toggle('ok',!!ok)}
+
+function wrap(p,id){
+  const n=p.length,b=new Uint8Array(8+n);
+  seq=(seq+1)&0xff;
+  b.set([0x00,seq,0x80,0x00,(n>>8)&0xff,n&0xff,(n+1)&0xff,id]);b.set(p,8);return b;
+}
+function send(payload,id=cmdId){
+  const pkt=wrap(Uint8Array.from(payload),id);
+  busy=busy.then(async()=>{
+    if(!wr){log('not connected, skipped '+hex(pkt));return}
+    try{
+      if(wr.properties.writeWithoutResponse) await wr.writeValueWithoutResponse(pkt);
+      else await wr.writeValue(pkt);
+      log('→ '+hex(pkt));
+    }catch(e){log('write failed: '+e.message)}
+  });
+  return busy;
+}
+const cks=a=>a.reduce((s,x)=>s+x,0)&0xff;
+const packHS=(h,s)=>{const v=((Math.round(h)%360)<<7)|Math.max(0,Math.min(100,Math.round(s)));return[(v>>8)&0xff,v&0xff]};
+
+// ---- commands (segment family, product 0xAA / Symphony_Line) ----
+function power(on){const p=[0x3B,on?0x23:0x24,0,0,0,0,0,0,0,0x32,0,0];p.push(cks(p));return send(p)}
+function colorEntries(list){ // list of [h,s] ; fills 20 entries
+  const n=20,p=[0xE1,0x03,0x00,n,0x00,0x00,n];
+  for(let i=0;i<n;i++){const [h,s]=list[i%list.length];p.push(0xA1,...packHS(h,s),st.bri)}
+  return send(p);
+}
+function white(){return send([0xE0,0x01,0x00,0xB1,0,0,0,0,st.bri,0,0,0x14,0,0],0x0A)}
+function scene(id){
+  const s=DATA.scenes[id];
+  const p=[0xE1,0x01,0x00,st.bri,s.perform_mode,s.other_mode,s.direction,s.density??100,+$('spd').value,0x00,0xA1,0,0,0,s.palette.length];
+  for(const [a,b,c] of s.palette)p.push(0xA1,a,b,c);
+  return send(p);
+}
+function music(m){
+  const p=new Array(54).fill(0);
+  const base='e1 05 01 64 08 00 00 64 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a1 00 00 00 06 a1 00 64 64 a1 96 64 64 a1 78 64 64 a1 5a 64 64 a1 3c 64 64 a1 1e 64 64'.split(' ').map(x=>parseInt(x,16));
+  base.forEach((v,i)=>p[i]=v);
+  p[3]=st.bri;p[4]=m;p[7]=+$('sens').value;
+  return send(p,0x0A);
+}
+function reapply(){
+  if(st.mode==='color')colorEntries([[st.hue,st.sat]]);
+  else if(st.mode==='white')white();
+  else if(st.mode==='pattern'&&st.pattern.length)colorEntries(st.pattern);
+  else if(st.mode==='scene'&&st.scene)scene(st.scene);
+  else if(st.mode==='music'&&st.music)music(st.music);
+  save();
+}
+
+// ---- connection ----
+async function connect(showAll){
+  if(!navigator.bluetooth){$('nobt').style.display='block';return}
+  try{
+    const opts=showAll?{acceptAllDevices:true,optionalServices:[SVC]}
+      :{filters:[{namePrefix:'IOTB'},{namePrefix:'LEDnet'},{namePrefix:'IOTWF'},{services:[SVC]}],optionalServices:[SVC]};
+    dev=await navigator.bluetooth.requestDevice(opts);
+    dev.addEventListener('gattserverdisconnected',onDisc);
+    await gattUp();
+  }catch(e){status('Connect cancelled or failed: '+e.message);log('connect error: '+e.message)}
+}
+async function gattUp(){
+  status('Connecting to '+(dev.name||'device')+'…');
+  const srv=await dev.gatt.connect();
+  const svc=await srv.getPrimaryService(SVC);
+  wr=await svc.getCharacteristic(WR);
+  const nt=await svc.getCharacteristic(NT);
+  nt.addEventListener('characteristicvaluechanged',e=>{
+    const b=new Uint8Array(e.target.value.buffer);let t='← '+hex(b);
+    const body=b.slice(8);if(body[0]===0x7b){try{t+='\n   '+new TextDecoder().decode(body)}catch(_){}}
+    log(t);
+  });
+  await nt.startNotifications();
+  status('Connected: '+(dev.name||dev.id),true);
+  log('connected '+(dev.name||'')+' writeNoResp='+wr.properties.writeWithoutResponse);
+  $('conn').textContent='Disconnect';
+  send([0xEA,0x81,0x8A,0x8B],0x0A); // state query
+}
+async function onDisc(){
+  wr=null;$('conn').textContent='Connect';status('Disconnected');log('disconnected');
+  if(userOff||!dev)return;
+  for(let i=0;i<3;i++){await new Promise(r=>setTimeout(r,1500*(i+1)));try{await gattUp();return}catch(e){log('reconnect failed: '+e.message)}}
+}
+$('conn').onclick=()=>{if(wr&&dev){userOff=true;dev.gatt.disconnect()}else{userOff=false;connect(false)}};
+$('showall').onclick=()=>{userOff=false;connect(true)};
+
+// ---- UI ----
+const hsl=(h,s)=>`hsl(${h} ${s}% ${100-s/2}%)`;
+function drawColor(){$('hv').textContent=st.hue+'°';$('sv').textContent=st.sat+'%';$('preview').style.background=hsl(st.hue,st.sat);$('hue').value=st.hue;$('sat').value=st.sat}
+let t=null;const debounce=f=>{clearTimeout(t);t=setTimeout(f,120)};
+$('hue').oninput=e=>{st.hue=+e.target.value;st.mode='color';drawColor();debounce(reapply)};
+$('sat').oninput=e=>{st.sat=+e.target.value;st.mode='color';drawColor();debounce(reapply)};
+$('bri').value=st.bri;$('bv').textContent=st.bri+'%';
+$('bri').oninput=e=>{st.bri=+e.target.value;$('bv').textContent=st.bri+'%';debounce(reapply)};
+$('on').onclick=()=>power(true);$('off').onclick=()=>power(false);
+$('white').onclick=()=>{st.mode='white';reapply()};
+const SW=[[0,100],[25,100],[45,100],[120,100],[180,100],[220,100],[270,100],[310,100],[340,70],[30,60],[200,40],[0,0]];
+$('swatches').innerHTML=SW.map(([h,s],i)=>`<button data-i="${i}" style="background:${hsl(h,s)}" aria-label="color"></button>`).join('');
+$('swatches').onclick=e=>{const i=e.target.dataset.i;if(i==null)return;[st.hue,st.sat]=SW[i];st.mode='color';drawColor();reapply()};
+
+const PRE={'Christmas':[[0,100],[120,100]],'Candy cane':[[0,100],[0,0]],'Halloween':[[25,100],[275,100]],'USA':[[0,100],[0,0],[230,100]],'Warm glow':[[30,70],[38,55]]};
+$('presets').innerHTML=Object.keys(PRE).map(k=>`<button data-k="${k}">${k}</button>`).join('');
+$('presets').onclick=e=>{const k=e.target.dataset.k;if(!k)return;st.pattern=PRE[k].slice();drawPat();st.mode='pattern';reapply()};
+function drawPat(){$('pat').innerHTML=st.pattern.length?st.pattern.map(([h,s])=>`<span style="background:${hsl(h,s)}"></span>`).join(''):'<p class="hint">No colors yet</p>'}
+$('padd').onclick=()=>{if(st.pattern.length<20){st.pattern.push([st.hue,st.sat]);drawPat();save()}};
+$('pclr').onclick=()=>{st.pattern=[];drawPat();save()};
+$('psend').onclick=()=>{if(st.pattern.length){st.mode='pattern';reapply()}};
+
+const scenes=Object.entries(DATA.scenes);
+function drawScenes(){const q=$('q').value.toLowerCase();
+  $('scenes').innerHTML=scenes.filter(([,s])=>s.name.toLowerCase().includes(q)).map(([id,s])=>`<button data-id="${id}" class="${st.mode==='scene'&&st.scene==id?'sel':''}">${s.name}</button>`).join('')}
+$('q').oninput=drawScenes;
+$('scenes').onclick=e=>{const id=e.target.dataset.id;if(!id)return;st.scene=id;st.mode='scene';reapply();drawScenes()};
+$('spd').oninput=e=>{$('spv').textContent=e.target.value;if(st.mode==='scene')debounce(reapply)};
+function drawMusic(){$('music').innerHTML=Object.entries(DATA.music).map(([m,n])=>`<button data-m="${m}" class="${st.mode==='music'&&st.music==m?'sel':''}">${n}</button>`).join('')}
+$('music').onclick=e=>{const m=e.target.dataset.m;if(!m)return;st.music=+m;st.mode='music';reapply();drawMusic()};
+$('sens').oninput=e=>{$('snv').textContent=e.target.value;if(st.mode==='music')debounce(reapply)};
+
+document.querySelector('.tabs').onclick=e=>{const tb=e.target.dataset.t;if(!tb)return;
+  document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('act',b.dataset.t===tb));
+  document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('act',p.id==='p-'+tb))};
+
+const setId=v=>{cmdId=v;$('c0b').classList.toggle('pri',v===0x0B);$('c0a').classList.toggle('pri',v===0x0A);log('cmdId = 0x'+v.toString(16))};
+$('c0b').onclick=()=>setId(0x0B);$('c0a').onclick=()=>setId(0x0A);setId(0x0B);
+$('rawgo').onclick=()=>{const b=$('raw').value.trim().split(/[\s,]+/).filter(Boolean).map(x=>parseInt(x,16));if(b.length&&b.every(x=>x>=0&&x<256))send(b);else log('bad hex')};
+$('copy').onclick=()=>navigator.clipboard?.writeText($('log').textContent).then(()=>log('log copied'),()=>log('copy failed'));
+
+if(!navigator.bluetooth)$('nobt').style.display='block';
+drawColor();drawPat();drawScenes();drawMusic();
+}
+</script>
+</body>
+</html>
