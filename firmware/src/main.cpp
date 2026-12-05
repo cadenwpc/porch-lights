@@ -1,0 +1,311 @@
+// Porch Lights relay
+// ESP32 that keeps one steady Bluetooth LE link to the SurpLife / Zengge
+// "Symphony_Line" controller (product 0xAA) and exposes it over Wi-Fi:
+//   - http://porchlights.local/  : the Porch Lights web app
+//   - Alexa (local Hue emulation): "Porch Lights" plus a few scene devices
+//
+// First boot: joins nothing, opens a Wi-Fi network called "PorchLights-Setup".
+// Connect to it with a phone and pick your home Wi-Fi.
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <WiFiManager.h>
+#include <ESPmDNS.h>
+#include <NimBLEDevice.h>
+#include <Espalexa.h>
+#include "page.h"    // generated in CI from index.html (gzipped)
+#include "scenes.h"
+
+// ---- settings -------------------------------------------------------------
+static const char* HOSTNAME   = "porchlights";            // http://porchlights.local
+static const char* TARGET_MAC = "08:65:f0:75:df:1f";      // from the SurpLife app's device page
+static const char* SVC_UUID   = "ffff";
+static const char* WR_UUID    = "ff01";
+static const char* NT_UUID    = "ff02";
+
+// ---- shared state ---------------------------------------------------------
+WebServer server(80);
+Espalexa espalexa;
+EspalexaDevice* mainDev = nullptr;
+
+struct Cmd { uint8_t id; uint16_t len; uint8_t data[200]; };
+static QueueHandle_t cmdQ;
+
+static volatile bool bleUp = false;
+static volatile int bleRssi = 0;
+static String bleName = "";
+static String bleAddr = "";
+static NimBLEClient* client = nullptr;
+static NimBLERemoteCharacteristic* wr = nullptr;
+static uint8_t seqNo = 0;
+static uint32_t notes = 0, writes = 0, connects = 0;
+
+// What the lights are showing, so Alexa brightness changes can re-send it.
+enum Mode : uint8_t { M_COLOR, M_WHITE, M_SCENE };
+static Mode lastMode = M_COLOR;
+static uint16_t lastHue = 30;
+static uint8_t lastSat = 100;
+static int lastScene = 0;
+static uint8_t lastBri = 100;
+
+// ---- command queue --------------------------------------------------------
+static bool enqueue(const uint8_t* d, uint16_t n, uint8_t id) {
+  if (n == 0 || n > sizeof(Cmd::data)) return false;
+  Cmd c; c.id = id; c.len = n; memcpy(c.data, d, n);
+  return xQueueSend(cmdQ, &c, pdMS_TO_TICKS(50)) == pdTRUE;
+}
+
+static uint8_t clampPct(int v) { return v < 1 ? 1 : (v > 100 ? 100 : v); }
+
+static void cmdPower(bool on) {
+  uint8_t p[13] = {0x3B, (uint8_t)(on ? 0x23 : 0x24), 0, 0, 0, 0, 0, 0, 0, 0x32, 0, 0, 0};
+  uint8_t s = 0; for (int i = 0; i < 12; i++) s += p[i];
+  p[12] = s;
+  enqueue(p, sizeof(p), 0x0B);
+}
+
+static void cmdColor(uint16_t hue, uint8_t sat, uint8_t bri) {
+  const uint8_t n = 20;
+  uint8_t p[7 + 4 * n] = {0xE1, 0x03, 0x00, n, 0x00, 0x00, n};
+  uint16_t v = ((hue % 360) << 7) | (sat > 100 ? 100 : sat);
+  for (int i = 0; i < n; i++) {
+    p[7 + i * 4] = 0xA1; p[8 + i * 4] = v >> 8; p[9 + i * 4] = v & 0xFF; p[10 + i * 4] = clampPct(bri);
+  }
+  enqueue(p, sizeof(p), 0x0B);
+}
+
+static void cmdWhite(uint8_t bri) {
+  uint8_t p[14] = {0xE0, 0x01, 0x00, 0xB1, 0, 0, 0, 0, clampPct(bri), 0, 0, 0x14, 0, 0};
+  enqueue(p, sizeof(p), 0x0A);
+}
+
+static void cmdScene(int idx, uint8_t bri) {
+  if (idx < 0 || idx >= SCENE_COUNT) return;
+  uint8_t p[200];
+  uint8_t n = SCENES[idx].len;
+  memcpy(p, SCENES[idx].payload, n);
+  p[3] = clampPct(bri);
+  enqueue(p, n, 0x0B);
+}
+
+static void reapply() {
+  if (lastMode == M_COLOR) cmdColor(lastHue, lastSat, lastBri);
+  else if (lastMode == M_WHITE) cmdWhite(lastBri);
+  else cmdScene(lastScene, lastBri);
+}
+
+static void rgbToHs(uint8_t r, uint8_t g, uint8_t b, uint16_t& h, uint8_t& s) {
+  uint8_t mx = max(r, max(g, b)), mn = min(r, min(g, b));
+  int d = mx - mn;
+  if (d == 0) { h = 0; s = 0; return; }
+  float hf;
+  if (mx == r) hf = 60.0f * fmodf(((float)(g - b) / d), 6.0f);
+  else if (mx == g) hf = 60.0f * (((float)(b - r) / d) + 2.0f);
+  else hf = 60.0f * (((float)(r - g) / d) + 4.0f);
+  if (hf < 0) hf += 360.0f;
+  h = (uint16_t)hf % 360;
+  s = (uint8_t)((d * 100) / mx);
+}
+
+// ---- Bluetooth ------------------------------------------------------------
+class ClientCB : public NimBLEClientCallbacks {
+  void onDisconnect(NimBLEClient* c) override { bleUp = false; wr = nullptr; Serial.println("BLE: disconnected"); }
+};
+static ClientCB clientCB;
+
+static void onNotify(NimBLERemoteCharacteristic*, uint8_t*, size_t, bool) { notes++; }
+
+static bool findAndConnect() {
+  NimBLEScan* sc = NimBLEDevice::getScan();
+  sc->setActiveScan(true);
+  sc->setInterval(100);
+  sc->setWindow(99);
+  Serial.println("BLE: scanning...");
+  NimBLEScanResults res = sc->start(6, false);
+
+  int best = -1, bestScore = -10000;
+  for (int i = 0; i < res.getCount(); i++) {
+    NimBLEAdvertisedDevice d = res.getDevice(i);
+    String addr = d.getAddress().toString().c_str();
+    std::string nm = d.getName();
+    int score;
+    if (addr.equalsIgnoreCase(TARGET_MAC)) score = 1000;          // our lights, by address
+    else if (nm.rfind("IOTB", 0) == 0 || nm.rfind("LEDnet", 0) == 0) score = 0;
+    else continue;
+    score += d.getRSSI();
+    if (score > bestScore) { bestScore = score; best = i; }
+  }
+  if (best < 0) { sc->clearResults(); Serial.println("BLE: lights not found"); return false; }
+
+  NimBLEAdvertisedDevice d = res.getDevice(best);
+  bleName = d.getName().c_str();
+  bleAddr = d.getAddress().toString().c_str();
+  Serial.printf("BLE: connecting to %s (%s) rssi %d\n", bleName.c_str(), bleAddr.c_str(), d.getRSSI());
+  bool ok = client->connect(&d, true);
+  sc->clearResults();
+  if (!ok) { Serial.println("BLE: connect failed"); return false; }
+
+  NimBLERemoteService* svc = client->getService(SVC_UUID);
+  if (!svc) { Serial.println("BLE: service ffff missing"); client->disconnect(); return false; }
+  NimBLERemoteCharacteristic* w = svc->getCharacteristic(WR_UUID);
+  NimBLERemoteCharacteristic* nt = svc->getCharacteristic(NT_UUID);
+  if (!w || !nt) { Serial.println("BLE: characteristics missing"); client->disconnect(); return false; }
+  if (nt->canNotify()) nt->subscribe(true, onNotify);  // the controller wants notifications on before commands
+  wr = w;
+  bleUp = true;
+  connects++;
+  Serial.println("BLE: ready");
+  return true;
+}
+
+static void bleTask(void*) {
+  NimBLEDevice::init("");
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);  // max transmit power for range
+  client = NimBLEDevice::createClient();
+  client->setClientCallbacks(&clientCB, false);
+  client->setConnectTimeout(10);
+
+  uint32_t backoff = 1000, lastRssi = 0;
+  for (;;) {
+    if (!bleUp || !client->isConnected()) {
+      bleUp = false; wr = nullptr;
+      if (findAndConnect()) backoff = 1000;
+      else { vTaskDelay(pdMS_TO_TICKS(backoff)); backoff = min<uint32_t>(backoff * 2, 30000); }
+      continue;
+    }
+    Cmd c;
+    if (xQueueReceive(cmdQ, &c, pdMS_TO_TICKS(1000)) == pdTRUE) {
+      if (!bleUp || !wr) { xQueueSendToFront(cmdQ, &c, 0); continue; }  // keep it for after reconnect
+      uint8_t pkt[8 + sizeof(Cmd::data)];
+      seqNo++;
+      pkt[0] = 0x00; pkt[1] = seqNo; pkt[2] = 0x80; pkt[3] = 0x00;
+      pkt[4] = c.len >> 8; pkt[5] = c.len & 0xFF; pkt[6] = (c.len + 1) & 0xFF; pkt[7] = c.id;
+      memcpy(pkt + 8, c.data, c.len);
+      bool ok = wr->writeValue(pkt, 8 + c.len, !wr->canWriteNoResponse());
+      if (ok) writes++; else Serial.println("BLE: write failed");
+      vTaskDelay(pdMS_TO_TICKS(40));  // don't flood the controller
+    }
+    if (millis() - lastRssi > 10000 && client->isConnected()) { bleRssi = client->getRssi(); lastRssi = millis(); }
+  }
+}
+
+// ---- Alexa ----------------------------------------------------------------
+static void onMainLight(EspalexaDevice* d) {
+  if (!d->getState()) { cmdPower(false); return; }
+  lastBri = clampPct(d->getPercent());
+  EspalexaDeviceProperty p = d->getLastChangedProperty();
+  cmdPower(true);
+  if (p == EspalexaDeviceProperty::ct) {
+    lastMode = M_WHITE;
+  } else if (p == EspalexaDeviceProperty::hs || p == EspalexaDeviceProperty::xy) {
+    uint16_t h; uint8_t s;
+    rgbToHs(d->getR(), d->getG(), d->getB(), h, s);
+    lastMode = M_COLOR; lastHue = h; lastSat = s;
+  }
+  reapply();
+}
+
+static void onScene(int idx, uint8_t value) {
+  if (value == 0) { cmdPower(false); if (mainDev) mainDev->setState(false); return; }
+  lastBri = clampPct((value * 100 + 127) / 255);
+  lastMode = M_SCENE; lastScene = idx;
+  cmdPower(true);
+  cmdScene(idx, lastBri);
+  if (mainDev) { mainDev->setState(true); mainDev->setPercent(lastBri); }
+}
+
+// ---- web ------------------------------------------------------------------
+static int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static void handleSend() {
+  String hx = server.arg("hex");
+  uint8_t id = (uint8_t)server.arg("id").toInt();
+  if (id != 0x0A && id != 0x0B) id = 0x0B;
+  uint8_t buf[sizeof(Cmd::data)];
+  size_t n = 0;
+  for (size_t i = 0; i + 1 < hx.length() && n < sizeof(buf); i += 2) {
+    int a = hexVal(hx[i]), b = hexVal(hx[i + 1]);
+    if (a < 0 || b < 0) { server.send(400, "text/plain", "bad hex"); return; }
+    buf[n++] = (a << 4) | b;
+  }
+  if (!n) { server.send(400, "text/plain", "empty"); return; }
+  bool ok = enqueue(buf, n, id);
+  server.send(ok ? 200 : 503, "text/plain", ok ? "ok" : "queue full");
+}
+
+static void handleStatus() {
+  char js[300];
+  snprintf(js, sizeof(js),
+           "{\"ble\":%s,\"name\":\"%s\",\"addr\":\"%s\",\"rssi\":%d,\"wifi_rssi\":%d,\"ip\":\"%s\",\"writes\":%u,\"notes\":%u,\"connects\":%u,\"uptime\":%lu}",
+           bleUp ? "true" : "false", bleName.c_str(), bleAddr.c_str(), bleUp ? bleRssi : 0, WiFi.RSSI(),
+           WiFi.localIP().toString().c_str(), writes, notes, connects, millis() / 1000);
+  server.send(200, "application/json", js);
+}
+
+static void handleIndex() {
+  server.sendHeader("Content-Encoding", "gzip");
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send_P(200, "text/html", (const char*)PAGE_GZ, PAGE_GZ_LEN);
+}
+
+// ---- setup / loop -----------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("\nPorch Lights relay starting");
+  cmdQ = xQueueCreate(16, sizeof(Cmd));
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(HOSTNAME);
+  WiFiManager wm;
+  wm.setConfigPortalTimeout(600);
+  wm.setConnectTimeout(30);
+  if (!wm.autoConnect("PorchLights-Setup")) {
+    Serial.println("Wi-Fi setup timed out, restarting");
+    ESP.restart();
+  }
+  WiFi.setSleep(true);  // required on ESP32 when Wi-Fi and Bluetooth run together
+  Serial.print("Wi-Fi: "); Serial.println(WiFi.localIP());
+  MDNS.begin(HOSTNAME);
+  MDNS.addService("http", "tcp", 80);
+
+  xTaskCreatePinnedToCore(bleTask, "ble", 8192, nullptr, 1, nullptr, 0);
+
+  server.on("/", HTTP_GET, handleIndex);
+  server.on("/api/send", HTTP_POST, handleSend);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/reset-wifi", HTTP_POST, []() {
+    server.send(200, "text/plain", "Wi-Fi settings cleared, restarting into setup mode");
+    delay(500);
+    WiFiManager wm2; wm2.resetSettings();
+    ESP.restart();
+  });
+  server.onNotFound([]() {
+    if (!espalexa.handleAlexaApiCall(server.uri(), server.arg(0))) server.send(404, "text/plain", "Not found");
+  });
+
+  mainDev = new EspalexaDevice("Porch Lights", onMainLight, EspalexaDeviceType::extendedcolor, 255);
+  espalexa.addDevice(mainDev);
+  for (int i = 0; i < SCENE_COUNT && i < 16; i++) {
+    espalexa.addDevice(SCENES[i].name, [i](uint8_t v) { onScene(i, v); }, 0);
+  }
+  espalexa.begin(&server);
+  Serial.println("Ready: http://porchlights.local/");
+}
+
+void loop() {
+  espalexa.loop();  // also services the web server
+  static uint32_t lastWifi = 0;
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifi > 30000) {
+    lastWifi = millis();
+    Serial.println("Wi-Fi lost, reconnecting");
+    WiFi.reconnect();
+  }
+  delay(1);
+}
