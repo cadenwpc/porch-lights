@@ -1,6 +1,6 @@
 {
   "name": "Porch Lights Relay",
-  "version": "dev",
+  "version": "202612052258",
   "new_install_prompt_erase": true,
   "builds": [
     {
