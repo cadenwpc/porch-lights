@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Install Porch Lights Relay</title>
+<style>
+body{margin:0;background:#0d0f14;color:#eef0f5;font:17px/1.55 -apple-system,system-ui,Segoe UI,sans-serif}
+main{max-width:640px;margin:0 auto;padding:40px 20px}
+h1{font-size:32px;margin:0 0 8px}
+p,li{color:#c4c8d4}
+ol{padding-left:22px}li{margin:10px 0}
+.box{background:#171a22;border:1px solid #262a35;border-radius:16px;padding:22px;margin:24px 0;text-align:center}
+esp-web-install-button button,esp-web-install-button [slot=activate]{font:inherit}
+code{background:#232733;padding:2px 6px;border-radius:6px}
+.warn{color:#ffb547}
+</style>
+<script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
+</head>
+<body><main>
+<h1>Porch Lights Relay</h1>
+<p>Installs the relay software on an ESP32 board from this browser. Use Chrome or Edge on a computer.</p>
+<div class="box">
+  <esp-web-install-button manifest="manifest.json">
+    <span slot="unsupported" class="warn">This browser can't talk to USB devices. Open this page in Chrome or Edge on a computer.</span>
+    <span slot="not-allowed" class="warn">This page must be opened over https.</span>
+  </esp-web-install-button>
+</div>
+<ol>
+  <li>Plug the ESP32 into this computer with a USB-C cable that carries data.</li>
+  <li>Click <b>Connect</b>, pick the board's port (often “CP210x” or “USB-SERIAL CH340”), then <b>Install</b>. If no port appears, the board needs its USB driver.</li>
+  <li>When it finishes, unplug it and plug it into a USB charger near the light controller.</li>
+  <li>On your phone, join the Wi-Fi network <code>PorchLights-Setup</code>, pick your home Wi-Fi (2.4 GHz) and enter its password.</li>
+  <li>Open <code>http://porchlights.local</code> on your phone. Then say <b>“Alexa, discover devices.”</b></li>
+</ol>
+<p>While the relay is running it holds the lights' only Bluetooth connection, so use the relay's page instead of Bluefy or the SurpLife app.</p>
+</main></body></html>
