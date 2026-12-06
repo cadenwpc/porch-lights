@@ -17,7 +17,7 @@
 #include "page.h"    // generated in CI from index.html (gzipped)
 #include "scenes.h"
 #include "sun.h"
-#include "sched.h"
+#include "porch_sched.h"
 #include <Preferences.h>
 #include <time.h>
 
