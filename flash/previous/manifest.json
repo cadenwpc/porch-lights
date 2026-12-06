@@ -1,0 +1,11 @@
+{
+  "name": "Porch Lights Relay (Dec 5 version, no timers)",
+  "version": "202612052258",
+  "new_install_prompt_erase": true,
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [{ "path": "porch-lights-relay.bin", "offset": 0 }]
+    }
+  ]
+}
