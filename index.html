@@ -146,6 +146,10 @@ select{width:100%;font:16px -apple-system,system-ui,sans-serif;background:#0d0f1
   <p class="hint">If buttons do nothing but the log shows writes succeeding, switch this and try again.</p>
   <label>Send raw payload (hex, transport header added)</label>
   <div class="row"><input type="text" id="raw" placeholder="71 23"><button id="rawgo" style="flex:none">Send</button></div>
+  <div id="relaybox" style="display:none;margin-top:14px">
+    <p class="hint" id="relayinfo" style="margin:0 0 8px">Relay software: checking…</p>
+    <button id="ota" style="width:100%">Update relay software over Wi-Fi</button>
+  </div>
   <div class="row" style="margin-top:10px"><button id="showall">Connect (show all devices)</button><button id="copy">Copy log</button></div>
   <div id="log"></div>
 </details></div>
@@ -445,9 +449,13 @@ $('tz').onchange=()=>setLoc({tz:$('tz').value});
 
 if(RELAY){
   $('norelay').style.display='none';$('tmain').style.display='block';loadClock();loadTimers();setInterval(()=>{if(!document.hidden&&$('p-timers').classList.contains('act'))loadClock()},30000);
-  $('conn').style.display='none';$('showall').parentElement.style.display='none';
+  $('conn').style.display='none';$('showall').parentElement.style.display='none';$('relaybox').style.display='block';
+  $('ota').onclick=async()=>{const b=$('ota');if(!b.dataset.sure){b.dataset.sure=1;b.textContent='Tap again to update (lights pause for ~1 min)';return}
+    b.disabled=true;b.textContent='Updating…';try{const r=await fetch('/api/update',{method:'POST'});$('relayinfo').textContent=await r.text()}catch(e){$('relayinfo').textContent='Could not start: '+errText(e)}
+    setTimeout(()=>{b.disabled=false;delete b.dataset.sure;b.textContent='Update relay software over Wi-Fi'},90000)};
   const poll=async()=>{try{const s=await (await withTimeout(fetch('/api/status'),4000)).json();
-      status(s.ble?('Relay connected to '+s.name+(s.rssi?' ('+s.rssi+' dBm)':'')):'Relay online, looking for the lights…',s.ble)}
+      status(s.ble?('Relay connected to '+s.name+(s.rssi?' ('+s.rssi+' dBm)':'')):('Relay online, looking for the lights…'+(s.last_error?' ('+s.last_error+')':'')),s.ble);
+      if(s.build)$('relayinfo').textContent='Relay software: '+s.build+(s.ota?' · '+s.ota:'')}
     catch(e){status('Can\'t reach the relay')}};
   poll();setInterval(()=>{if(!document.hidden)poll()},5000);
 }else if(!navigator.bluetooth)$('nobt').style.display='block';
