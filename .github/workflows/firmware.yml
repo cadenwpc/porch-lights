@@ -33,6 +33,7 @@ jobs:
             0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin \
             0xe000 ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin \
             0x10000 $B/firmware.bin
+          cp $B/firmware.bin flash/app.bin
           ls -la flash
       - name: Publish image to GitHub Pages
         run: |
@@ -40,6 +41,6 @@ jobs:
           sed -i "s/\"version\": *\"[^\"]*\"/\"version\": \"$VER\"/" flash/manifest.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add flash/porch-lights-relay.bin flash/manifest.json
+          git add flash/porch-lights-relay.bin flash/app.bin flash/manifest.json
           git commit -m "Build relay firmware $VER [skip ci]" || echo "no changes"
           for i in 1 2 3; do git pull --rebase -X theirs origin main && git push && break; sleep 5; done
