@@ -8,7 +8,7 @@
 <style>
 :root{--bg:#0d0f14;--card:#171a22;--line:#262a35;--ink:#eef0f5;--mute:#8b90a0;--acc:#ffb547;--on:#3ddc84;--off:#ff5a5f}
 *{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 calc(env(safe-area-inset-bottom) + 24px)}
+body{max-width:760px;margin:0 auto;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 calc(env(safe-area-inset-bottom) + 24px)}
 header{display:flex;align-items:center;gap:12px;padding:16px 18px 8px}
 h1{font-size:24px;margin:0;flex:1}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--off);flex:none}
@@ -149,6 +149,7 @@ select{width:100%;font:16px -apple-system,system-ui,sans-serif;background:#0d0f1
   <div id="relaybox" style="display:none;margin-top:14px">
     <p class="hint" id="relayinfo" style="margin:0 0 8px">Relay software: checking…</p>
     <button id="ota" style="width:100%">Update relay software over Wi-Fi</button>
+    <button id="rollback" style="width:100%;margin-top:8px;display:none">Go back to previous version</button>
   </div>
   <div class="row" style="margin-top:10px"><button id="showall">Connect (show all devices)</button><button id="copy">Copy log</button></div>
   <div id="log"></div>
@@ -453,9 +454,12 @@ if(RELAY){
   $('ota').onclick=async()=>{const b=$('ota');if(!b.dataset.sure){b.dataset.sure=1;b.textContent='Tap again to update (lights pause for ~1 min)';return}
     b.disabled=true;b.textContent='Updating…';try{const r=await fetch('/api/update',{method:'POST'});$('relayinfo').textContent=await r.text()}catch(e){$('relayinfo').textContent='Could not start: '+errText(e)}
     setTimeout(()=>{b.disabled=false;delete b.dataset.sure;b.textContent='Update relay software over Wi-Fi'},90000)};
+  $('rollback').onclick=async()=>{const b=$('rollback');if(!b.dataset.sure){b.dataset.sure=1;b.textContent='Tap again to switch back';return}
+    b.disabled=true;try{const r=await fetch('/api/rollback',{method:'POST'});$('relayinfo').textContent=await r.text()}catch(e){$('relayinfo').textContent='Could not switch: '+errText(e)}};
   const poll=async()=>{try{const s=await (await withTimeout(fetch('/api/status'),4000)).json();
       status(s.ble?('Relay connected to '+s.name+(s.rssi?' ('+s.rssi+' dBm)':'')):('Relay online, looking for the lights…'+(s.last_error?' ('+s.last_error+')':'')),s.ble);
-      if(s.build)$('relayinfo').textContent='Relay software: '+s.build+(s.ota?' · '+s.ota:'')}
+      if(s.build)$('relayinfo').textContent='Relay software: '+s.build+(s.ota?' · '+s.ota:'')+(s.ip?' · Address: http://'+s.ip:'')+(s.heap?' · Free memory: '+Math.round(s.heap/1024)+' KB':'');
+      $('rollback').style.display=s.prev?'block':'none';}
     catch(e){status('Can\'t reach the relay')}};
   poll();setInterval(()=>{if(!document.hidden)poll()},5000);
 }else if(!navigator.bluetooth)$('nobt').style.display='block';
