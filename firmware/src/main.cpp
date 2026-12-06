@@ -23,6 +23,7 @@
 #include <time.h>
 #include <HTTPUpdate.h>
 #include <WiFiClientSecure.h>
+#include <esp_ota_ops.h>
 
 // ---- settings -------------------------------------------------------------
 static const char* HOSTNAME   = "porchlights";            // http://porchlights.local
@@ -49,7 +50,7 @@ static String bleAddr = "";
 static NimBLEClient* client = nullptr;
 static NimBLERemoteCharacteristic* wr = nullptr;
 static uint8_t seqNo = 0;
-static uint32_t notes = 0, writes = 0, connects = 0, attempts = 0, scans = 0, failsInRow = 0;
+static uint32_t notes = 0, writes = 0, connects = 0, attempts = 0, scans = 0;
 static char lastErr[120] = "";
 static void setErr(const char* fmt, ...) {
   char b[120]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
@@ -61,7 +62,7 @@ static TaskHandle_t bleTaskHandle = nullptr;
 
 
 // What the lights are showing, so Alexa brightness changes can re-send it.
-enum Mode : uint8_t { M_COLOR, M_WHITE, M_SCENE };
+enum Mode : uint8_t { M_COLOR, M_WHITE, M_SCENE, M_XMAS };
 static Mode lastMode = M_COLOR;
 static uint16_t lastHue = 30;
 static uint8_t lastSat = 100;
@@ -108,7 +109,18 @@ static void cmdScene(int idx, uint8_t bri) {
   enqueue(p, n, 0x0B);
 }
 
+static void cmdXmasColors(uint8_t bri) {  // static red / green alternating along the roofline
+  const uint8_t n = 20;
+  uint8_t p[7 + 4 * n] = {0xE1, 0x03, 0x00, n, 0x00, 0x00, n};
+  for (int i = 0; i < n; i++) {
+    uint16_t v = ((i % 2 ? 120 : 0) << 7) | 100;
+    p[7 + i * 4] = 0xA1; p[8 + i * 4] = v >> 8; p[9 + i * 4] = v & 0xFF; p[10 + i * 4] = clampPct(bri);
+  }
+  enqueue(p, sizeof(p), 0x0B);
+}
+
 static void reapply() {
+  if (lastMode == M_XMAS) { cmdXmasColors(lastBri); return; }
   if (lastMode == M_COLOR) cmdColor(lastHue, lastSat, lastBri);
   else if (lastMode == M_WHITE) cmdWhite(lastBri);
   else cmdScene(lastScene, lastBri);
@@ -197,19 +209,8 @@ static void bleTask(void*) {
   for (;;) {
     if (!bleUp || !client->isConnected()) {
       bleUp = false; wr = nullptr;
-      if (findAndConnect()) { backoff = 1000; failsInRow = 0; }
-      else {
-        // After repeated failures start over with a brand-new client; a stale one can wedge.
-        if (++failsInRow % 3 == 0) {
-          Serial.println("BLE: recreating client");
-          if (client->isConnected()) client->disconnect();
-          NimBLEDevice::deleteClient(client);
-          client = NimBLEDevice::createClient();
-          client->setClientCallbacks(&clientCB, false);
-          client->setConnectTimeout(10);
-        }
-        vTaskDelay(pdMS_TO_TICKS(backoff)); backoff = min<uint32_t>(backoff * 2, 20000);
-      }
+      if (findAndConnect()) backoff = 1000;
+      else { vTaskDelay(pdMS_TO_TICKS(backoff)); backoff = min<uint32_t>(backoff * 2, 30000); }
       continue;
     }
     Cmd c;
@@ -230,7 +231,7 @@ static void bleTask(void*) {
 
 // ---- Alexa ----------------------------------------------------------------
 static void onMainLight(EspalexaDevice* d) {
-  if (!d->getState()) { cmdPower(false); return; }
+  if (!d->getState()) { cmdPower(false); looksOffExcept(-1); return; }
   lastBri = clampPct(d->getPercent());
   EspalexaDeviceProperty p = d->getLastChangedProperty();
   cmdPower(true);
@@ -240,24 +241,40 @@ static void onMainLight(EspalexaDevice* d) {
     uint16_t h; uint8_t s;
     rgbToHs(d->getR(), d->getG(), d->getB(), h, s);
     lastMode = M_COLOR; lastHue = h; lastSat = s;
+    looksOffExcept(-1);  // a plain color replaces any scene
   }
   reapply();
 }
 
-static void onScene(int idx, uint8_t value) {
-  if (value == 0) { cmdPower(false); if (mainDev) mainDev->setState(false); return; }
+// "Looks" are the Alexa switches besides Porch Lights: the scenes, then Warm White, then Christmas Colors.
+static const int LOOK_WHITE = SCENE_COUNT, LOOK_XMAS = SCENE_COUNT + 1, LOOK_COUNT = SCENE_COUNT + 2;
+static EspalexaDevice* lookDevs[LOOK_COUNT] = {};
+
+static void looksOffExcept(int keep) {
+  for (int i = 0; i < LOOK_COUNT; i++) if (i != keep && lookDevs[i]) lookDevs[i]->setValue(0);
+}
+
+static void onLook(int idx, uint8_t value) {
+  if (value == 0) {
+    cmdPower(false);
+    looksOffExcept(-1);
+    if (mainDev) mainDev->setState(false);
+    return;
+  }
   lastBri = clampPct((value * 100 + 127) / 255);
-  lastMode = M_SCENE; lastScene = idx;
   cmdPower(true);
-  cmdScene(idx, lastBri);
-  if (mainDev) { mainDev->setState(true); mainDev->setPercent(lastBri); }
+  if (idx == LOOK_WHITE) { lastMode = M_WHITE; cmdWhite(lastBri); }
+  else if (idx == LOOK_XMAS) { lastMode = M_XMAS; cmdXmasColors(lastBri); }
+  else { lastMode = M_SCENE; lastScene = idx; cmdScene(idx, lastBri); }
+  looksOffExcept(idx);  // only the look that's playing shows as on
+  if (mainDev) mainDev->setPercent(lastBri);
+}
 }
 
 // ---- clock & schedules ----------------------------------------------------
 Preferences prefs;
 static String tzStr = DEFAULT_TZ;
 static float latV = NAN, lonV = NAN;
-static Sched scheds[SCHED_MAX];
 static int schedCount = 0;
 static String schedText = "";
 static int32_t lastFired[SCHED_MAX];
@@ -286,17 +303,41 @@ static void refreshSun(const struct tm& lt) {
 
 static void applyTz() { setenv("TZ", tzStr.c_str(), 1); tzset(); sunDayKey = -1; }
 
+// Calls fn(index, sched) for each line of text. Returns the count, or -(line number) if a line is bad.
+// Only one schedule is ever held in memory at a time.
+template <typename F>
+static int schedForEach(const String& text, F fn) {
+  int idx = 0, lineNo = 0, start = 0, len = text.length();
+  Sched* s = (Sched*)malloc(sizeof(Sched));
+  if (!s) return -1;
+  while (start < len) {
+    int e = text.indexOf('\n', start);
+    if (e < 0) e = len;
+    lineNo++;
+    String line = text.substring(start, e);
+    line.trim();
+    start = e + 1;
+    if (line.length() == 0) continue;
+    if (idx >= SCHED_MAX || !schedParse(line.c_str(), *s) ||
+        schedEachCmd(s->cmds, [](uint8_t, const uint8_t*, int) {}) < 0) { free(s); return -lineNo; }
+    fn(idx, *s);
+    idx++;
+  }
+  free(s);
+  return idx;
+}
+
 static void runSched(int i) {
-  if (i < 0 || i >= schedCount) return;
-  Serial.printf("Schedule: %s\n", scheds[i].label);
-  schedEachCmd(scheds[i].cmds, [](uint8_t id, const uint8_t* d, int n) { enqueue(d, n, id); });
+  schedForEach(schedText, [i](int idx, const Sched& s) {
+    if (idx != i) return;
+    Serial.printf("Schedule: %s\n", s.label);
+    schedEachCmd(s.cmds, [](uint8_t id, const uint8_t* d, int n) { enqueue(d, n, id); });
+  });
 }
 
 static bool loadSchedText(const String& text, int* bad) {
-  static Sched tmp[SCHED_MAX];
-  int n = schedParseAll(text.c_str(), tmp, SCHED_MAX, bad);
-  if (n < 0) return false;
-  memcpy(scheds, tmp, sizeof(Sched) * n);
+  int n = schedForEach(text, [](int, const Sched&) {});
+  if (n < 0) { if (bad) *bad = -n; return false; }
   schedCount = n;
   schedText = text;
   for (int i = 0; i < SCHED_MAX; i++) lastFired[i] = -1;
@@ -304,7 +345,7 @@ static bool loadSchedText(const String& text, int* bad) {
 }
 
 static void loadSettings() {
-  prefs.begin("porch", false);
+  prefs.begin("porch", true);
   tzStr = prefs.getString("tz", DEFAULT_TZ);
   latV = prefs.getFloat("lat", NAN);
   lonV = prefs.getFloat("lon", NAN);
@@ -318,6 +359,7 @@ static void loadSettings() {
       free(buf);
     }
   }
+  prefs.end();
 }
 
 static void schedTick() {
@@ -334,19 +376,20 @@ static void schedTick() {
   lastMinuteKey = minuteKey;
   refreshSun(lt);
   int dayKey = lt.tm_year * 400 + lt.tm_yday;
-  for (int i = 0; i < schedCount; i++) {
-    const Sched& s = scheds[i];
-    if (!s.en || !(s.days & (1 << lt.tm_wday))) continue;
-    if (schedTarget(s, sunRise, sunSet) != minuteNow) continue;
-    if (lastFired[i] == dayKey) continue;
+  int wday = lt.tm_wday;
+  schedForEach(schedText, [&](int i, const Sched& s) {
+    if (!s.en || !(s.days & (1 << wday))) return;
+    if (schedTarget(s, sunRise, sunSet) != minuteNow) return;
+    if (lastFired[i] == dayKey) return;
     lastFired[i] = dayKey;
-    runSched(i);
-  }
+    Serial.printf("Schedule: %s\n", s.label);
+    schedEachCmd(s.cmds, [](uint8_t id, const uint8_t* d, int n) { enqueue(d, n, id); });
+  });
 }
 
 static String hhmm(int m) {
   if (m < 0) return "";
-  char b[6]; snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60); return String(b);
+  char b[8]; snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60); return String(b);
 }
 
 static String jsonEsc(const String& s) {
@@ -385,12 +428,12 @@ static void handleLocation() {
     float la = server.arg("lat").toFloat(), lo = server.arg("lon").toFloat();
     if (la < -90 || la > 90 || lo < -180 || lo > 180) { server.send(400, "text/plain", "bad location"); return; }
     latV = la; lonV = lo;
-    prefs.putFloat("lat", latV); prefs.putFloat("lon", lonV);
+    prefs.begin("porch", false); prefs.putFloat("lat", latV); prefs.putFloat("lon", lonV); prefs.end();
   }
   if (server.hasArg("tz")) {
     String z = server.arg("tz");
     if (z.length() < 3 || z.length() > 60) { server.send(400, "text/plain", "bad tz"); return; }
-    tzStr = z; prefs.putString("tz", tzStr); applyTz();
+    tzStr = z; prefs.begin("porch", false); prefs.putString("tz", tzStr); prefs.end(); applyTz();
   }
   sunDayKey = -1;
   handleClock();
@@ -403,8 +446,9 @@ static void handleSetSchedules() {
   if (body.length() > 15000) { server.send(400, "text/plain", "too large"); return; }
   int bad = 0;
   if (!loadSchedText(body, &bad)) { server.send(400, "text/plain", "invalid schedule on line " + String(bad)); return; }
-  prefs.putBytes("sched", body.c_str(), body.length());
-  if (body.length() == 0) prefs.remove("sched");
+  prefs.begin("porch", false);
+  if (body.length() == 0) prefs.remove("sched"); else prefs.putBytes("sched", body.c_str(), body.length());
+  prefs.end();
   server.send(200, "text/plain", "saved " + String(schedCount));
 }
 
@@ -437,6 +481,13 @@ static void doOta() {
   if (bleTaskHandle) vTaskResume(bleTaskHandle);
 }
 
+static String otherAppInfo() {  // the version in the other slot, if any
+  const esp_partition_t* other = esp_ota_get_next_update_partition(NULL);
+  esp_app_desc_t d;
+  if (!other || esp_ota_get_partition_description(other, &d) != ESP_OK) return "";
+  return "available";  // build dates in the descriptor are the core library's, so don't show them
+}
+
 // ---- web ------------------------------------------------------------------
 static int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -462,12 +513,12 @@ static void handleSend() {
 }
 
 static void handleStatus() {
-  char js[700];
+  char js[900];
   snprintf(js, sizeof(js),
-           "{\"ble\":%s,\"name\":\"%s\",\"addr\":\"%s\",\"rssi\":%d,\"seen_rssi\":%d,\"wifi_rssi\":%d,\"ip\":\"%s\",\"writes\":%u,\"notes\":%u,\"connects\":%u,\"attempts\":%u,\"scans\":%u,\"last_error\":\"%s\",\"ota\":\"%s\",\"build\":\"%s\",\"heap\":%u,\"uptime\":%lu}",
+           "{\"ble\":%s,\"name\":\"%s\",\"addr\":\"%s\",\"rssi\":%d,\"seen_rssi\":%d,\"wifi_rssi\":%d,\"ip\":\"%s\",\"writes\":%u,\"notes\":%u,\"connects\":%u,\"attempts\":%u,\"scans\":%u,\"last_error\":\"%s\",\"ota\":\"%s\",\"build\":\"%s\",\"prev\":\"%s\",\"heap\":%u,\"min_heap\":%u,\"uptime\":%lu}",
            bleUp ? "true" : "false", bleName.c_str(), bleAddr.c_str(), bleUp ? bleRssi : 0, (int)seenRssi, WiFi.RSSI(),
-           WiFi.localIP().toString().c_str(), writes, notes, connects, attempts, scans, lastErr, otaResult.c_str(), FW_BUILD,
-           (unsigned)ESP.getFreeHeap(), millis() / 1000);
+           WiFi.localIP().toString().c_str(), writes, notes, connects, attempts, scans, lastErr, otaResult.c_str(), FW_BUILD, otherAppInfo().c_str(),
+           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(), millis() / 1000);
   server.send(200, "application/json", js);
 }
 
@@ -514,6 +565,15 @@ void setup() {
     otaRequested = true;
     server.send(200, "text/plain", "Updating. The relay will download the new version and restart in about a minute.");
   });
+  server.on("/api/rollback", HTTP_POST, []() {
+    const esp_partition_t* other = esp_ota_get_next_update_partition(NULL);
+    esp_app_desc_t d;
+    if (!other || esp_ota_get_partition_description(other, &d) != ESP_OK) { server.send(400, "text/plain", "No previous version stored on the relay"); return; }
+    if (esp_ota_set_boot_partition(other) != ESP_OK) { server.send(500, "text/plain", "Could not switch versions"); return; }
+    server.send(200, "text/plain", "Switching back to the previous version and restarting");
+    delay(500);
+    ESP.restart();
+  });
   server.on("/api/reset-wifi", HTTP_POST, []() {
     server.send(200, "text/plain", "Wi-Fi settings cleared, restarting into setup mode");
     delay(500);
@@ -526,8 +586,10 @@ void setup() {
 
   mainDev = new EspalexaDevice("Porch Lights", onMainLight, EspalexaDeviceType::extendedcolor, 255);
   espalexa.addDevice(mainDev);
-  for (int i = 0; i < SCENE_COUNT && i < 16; i++) {
-    espalexa.addDevice(SCENES[i].name, [i](uint8_t v) { onScene(i, v); }, 0);
+  for (int i = 0; i < LOOK_COUNT; i++) {
+    const char* name = i < SCENE_COUNT ? SCENES[i].name : (i == LOOK_WHITE ? "Warm White Lights" : "Christmas Colors");
+    lookDevs[i] = new EspalexaDevice(name, [i](uint8_t v) { onLook(i, v); }, 0);
+    espalexa.addDevice(lookDevs[i]);
   }
   espalexa.begin(&server);
   Serial.println("Ready: http://porchlights.local/");
