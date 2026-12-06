@@ -16,6 +16,10 @@
 #include <Espalexa.h>
 #include "page.h"    // generated in CI from index.html (gzipped)
 #include "scenes.h"
+#include "sun.h"
+#include "sched.h"
+#include <Preferences.h>
+#include <time.h>
 
 // ---- settings -------------------------------------------------------------
 static const char* HOSTNAME   = "porchlights";            // http://porchlights.local
@@ -23,6 +27,7 @@ static const char* TARGET_MAC = "08:65:f0:75:df:1f";      // from the SurpLife a
 static const char* SVC_UUID   = "ffff";
 static const char* WR_UUID    = "ff01";
 static const char* NT_UUID    = "ff02";
+static const char* DEFAULT_TZ = "EST5EDT,M3.2.0,M11.1.0"; // US Eastern; changeable in the app
 
 // ---- shared state ---------------------------------------------------------
 WebServer server(80);
@@ -215,6 +220,168 @@ static void onScene(int idx, uint8_t value) {
   if (mainDev) { mainDev->setState(true); mainDev->setPercent(lastBri); }
 }
 
+// ---- clock & schedules ----------------------------------------------------
+Preferences prefs;
+static String tzStr = DEFAULT_TZ;
+static float latV = NAN, lonV = NAN;
+static Sched scheds[SCHED_MAX];
+static int schedCount = 0;
+static String schedText = "";
+static int32_t lastFired[SCHED_MAX];
+static int sunDayKey = -1, sunRise = -1, sunSet = -1;
+
+static bool timeOk() { return time(nullptr) > 1700000000; }
+
+static int utcOffsetMin() {
+  time_t now = time(nullptr);
+  struct tm lt, gt;
+  localtime_r(&now, &lt); gmtime_r(&now, &gt);
+  int d = (lt.tm_year - gt.tm_year) * 400 + (lt.tm_yday - gt.tm_yday);  // -1, 0 or +1 day
+  if (d > 1) d = -1; else if (d < -1) d = 1;
+  return d * 1440 + (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
+}
+
+static void refreshSun(const struct tm& lt) {
+  int key = lt.tm_year * 400 + lt.tm_yday;
+  if (key == sunDayKey) return;
+  sunDayKey = key;
+  if (isnan(latV) || isnan(lonV)) { sunRise = sunSet = -1; return; }
+  int off = utcOffsetMin();
+  sunRise = sunMinutes(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, latV, lonV, true, off);
+  sunSet = sunMinutes(lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, latV, lonV, false, off);
+}
+
+static void applyTz() { setenv("TZ", tzStr.c_str(), 1); tzset(); sunDayKey = -1; }
+
+static void runSched(int i) {
+  if (i < 0 || i >= schedCount) return;
+  Serial.printf("Schedule: %s\n", scheds[i].label);
+  schedEachCmd(scheds[i].cmds, [](uint8_t id, const uint8_t* d, int n) { enqueue(d, n, id); });
+}
+
+static bool loadSchedText(const String& text, int* bad) {
+  static Sched tmp[SCHED_MAX];
+  int n = schedParseAll(text.c_str(), tmp, SCHED_MAX, bad);
+  if (n < 0) return false;
+  memcpy(scheds, tmp, sizeof(Sched) * n);
+  schedCount = n;
+  schedText = text;
+  for (int i = 0; i < SCHED_MAX; i++) lastFired[i] = -1;
+  return true;
+}
+
+static void loadSettings() {
+  prefs.begin("porch", false);
+  tzStr = prefs.getString("tz", DEFAULT_TZ);
+  latV = prefs.getFloat("lat", NAN);
+  lonV = prefs.getFloat("lon", NAN);
+  size_t len = prefs.getBytesLength("sched");
+  if (len > 0 && len < 16000) {
+    char* buf = (char*)malloc(len + 1);
+    if (buf) {
+      prefs.getBytes("sched", buf, len); buf[len] = 0;
+      int bad = 0;
+      if (!loadSchedText(String(buf), &bad)) Serial.printf("Saved schedules invalid at line %d\n", bad);
+      free(buf);
+    }
+  }
+}
+
+static void schedTick() {
+  static uint32_t lastCheck = 0;
+  static int lastMinuteKey = -1;
+  if (millis() - lastCheck < 1000) return;
+  lastCheck = millis();
+  if (!timeOk()) return;
+  time_t now = time(nullptr);
+  struct tm lt; localtime_r(&now, &lt);
+  int minuteNow = lt.tm_hour * 60 + lt.tm_min;
+  int minuteKey = (lt.tm_yday * 1440) + minuteNow;
+  if (minuteKey == lastMinuteKey) return;
+  lastMinuteKey = minuteKey;
+  refreshSun(lt);
+  int dayKey = lt.tm_year * 400 + lt.tm_yday;
+  for (int i = 0; i < schedCount; i++) {
+    const Sched& s = scheds[i];
+    if (!s.en || !(s.days & (1 << lt.tm_wday))) continue;
+    if (schedTarget(s, sunRise, sunSet) != minuteNow) continue;
+    if (lastFired[i] == dayKey) continue;
+    lastFired[i] = dayKey;
+    runSched(i);
+  }
+}
+
+static String hhmm(int m) {
+  if (m < 0) return "";
+  char b[6]; snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60); return String(b);
+}
+
+static String jsonEsc(const String& s) {
+  String o; o.reserve(s.length() + 4);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((uint8_t)c < 0x20) o += ' ';
+    else o += c;
+  }
+  return o;
+}
+
+static void handleClock() {
+  String js = "{\"synced\":";
+  js += timeOk() ? "true" : "false";
+  if (timeOk()) {
+    time_t now = time(nullptr);
+    struct tm lt; localtime_r(&now, &lt);
+    refreshSun(lt);
+    char b[40]; strftime(b, sizeof(b), "%a %b %d, %I:%M %p", &lt);
+    js += ",\"now\":\""; js += b; js += "\"";
+    js += ",\"wday\":"; js += lt.tm_wday;
+    js += ",\"sunrise\":\""; js += hhmm(sunRise); js += "\"";
+    js += ",\"sunset\":\""; js += hhmm(sunSet); js += "\"";
+  }
+  js += ",\"tz\":\""; js += jsonEsc(tzStr); js += "\"";
+  js += ",\"hasLocation\":"; js += (isnan(latV) || isnan(lonV)) ? "false" : "true";
+  if (!isnan(latV) && !isnan(lonV)) { js += ",\"lat\":"; js += String(latV, 4); js += ",\"lon\":"; js += String(lonV, 4); }
+  js += "}";
+  server.send(200, "application/json", js);
+}
+
+static void handleLocation() {
+  if (server.hasArg("lat") && server.hasArg("lon")) {
+    float la = server.arg("lat").toFloat(), lo = server.arg("lon").toFloat();
+    if (la < -90 || la > 90 || lo < -180 || lo > 180) { server.send(400, "text/plain", "bad location"); return; }
+    latV = la; lonV = lo;
+    prefs.putFloat("lat", latV); prefs.putFloat("lon", lonV);
+  }
+  if (server.hasArg("tz")) {
+    String z = server.arg("tz");
+    if (z.length() < 3 || z.length() > 60) { server.send(400, "text/plain", "bad tz"); return; }
+    tzStr = z; prefs.putString("tz", tzStr); applyTz();
+  }
+  sunDayKey = -1;
+  handleClock();
+}
+
+static void handleGetSchedules() { server.send(200, "text/plain", schedText); }
+
+static void handleSetSchedules() {
+  String body = server.arg("plain");
+  if (body.length() > 15000) { server.send(400, "text/plain", "too large"); return; }
+  int bad = 0;
+  if (!loadSchedText(body, &bad)) { server.send(400, "text/plain", "invalid schedule on line " + String(bad)); return; }
+  prefs.putBytes("sched", body.c_str(), body.length());
+  if (body.length() == 0) prefs.remove("sched");
+  server.send(200, "text/plain", "saved " + String(schedCount));
+}
+
+static void handleRunSchedule() {
+  int i = server.arg("i").toInt();
+  if (i < 0 || i >= schedCount) { server.send(400, "text/plain", "no such schedule"); return; }
+  runSched(i);
+  server.send(200, "text/plain", "ok");
+}
+
 // ---- web ------------------------------------------------------------------
 static int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -260,6 +427,7 @@ void setup() {
   delay(200);
   Serial.println("\nPorch Lights relay starting");
   cmdQ = xQueueCreate(16, sizeof(Cmd));
+  loadSettings();
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(HOSTNAME);
@@ -272,6 +440,7 @@ void setup() {
   }
   WiFi.setSleep(true);  // required on ESP32 when Wi-Fi and Bluetooth run together
   Serial.print("Wi-Fi: "); Serial.println(WiFi.localIP());
+  configTzTime(tzStr.c_str(), "pool.ntp.org", "time.google.com", "time.nist.gov");
   MDNS.begin(HOSTNAME);
   MDNS.addService("http", "tcp", 80);
 
@@ -280,6 +449,11 @@ void setup() {
   server.on("/", HTTP_GET, handleIndex);
   server.on("/api/send", HTTP_POST, handleSend);
   server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/clock", HTTP_GET, handleClock);
+  server.on("/api/location", HTTP_POST, handleLocation);
+  server.on("/api/schedules", HTTP_GET, handleGetSchedules);
+  server.on("/api/schedules", HTTP_POST, handleSetSchedules);
+  server.on("/api/schedules/run", HTTP_POST, handleRunSchedule);
   server.on("/api/reset-wifi", HTTP_POST, []() {
     server.send(200, "text/plain", "Wi-Fi settings cleared, restarting into setup mode");
     delay(500);
@@ -301,6 +475,7 @@ void setup() {
 
 void loop() {
   espalexa.loop();  // also services the web server
+  schedTick();
   static uint32_t lastWifi = 0;
   if (WiFi.status() != WL_CONNECTED && millis() - lastWifi > 30000) {
     lastWifi = millis();
