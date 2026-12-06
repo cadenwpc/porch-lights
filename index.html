@@ -44,6 +44,10 @@ details summary{cursor:pointer;color:var(--mute);font-size:15px}
 .tabs button{flex:1;min-height:40px;font-size:14px}
 .tabs button.act{background:var(--acc);color:#1a1205;border:0;font-weight:600}
 .seg button{flex:1;padding:0 6px;min-height:42px}
+select{width:100%;font:16px -apple-system,system-ui,sans-serif;background:#0d0f14;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px;min-height:44px}
+.trow{display:flex;align-items:center;gap:10px}.trow .tx{flex:1}.trow b{display:block;font-size:17px}
+.trow .when{color:var(--mute);font-size:14px}.trow button{min-height:40px;padding:0 12px;font-size:14px}
+.off .tx{opacity:.5}
 .pane{display:none}.pane.act{display:block}
 #nobt{display:none;background:#3d2a12;border-color:#6b4a1c}
 </style>
@@ -61,7 +65,7 @@ details summary{cursor:pointer;color:var(--mute);font-size:15px}
 </div>
 
 <div class="tabs">
-  <button data-t="color" class="act">Color</button><button data-t="pattern">Pattern</button><button data-t="scenes">Scenes</button><button data-t="music">Music</button>
+  <button data-t="color" class="act">Color</button><button data-t="pattern">Pattern</button><button data-t="scenes">Scenes</button><button data-t="music">Music</button><button data-t="timers">Timers</button>
 </div>
 
 <div class="pane act" id="p-color"><div class="card">
@@ -96,6 +100,45 @@ details summary{cursor:pointer;color:var(--mute);font-size:15px}
   <div class="list" id="music"></div>
   <p class="hint">Uses the microphone in the light controller, not your phone.</p>
 </div></div>
+
+<div class="pane" id="p-timers">
+  <div class="card" id="norelay"><b>Timers run on the Wi-Fi relay.</b><p class="hint">Open <b>http://porchlights.local</b> on your home Wi-Fi to set them up.</p></div>
+  <div id="tmain" style="display:none">
+  <div class="card">
+    <div id="clock" class="hint" style="margin:0">Checking the relay's clock…</div>
+    <details id="locbox" style="margin-top:10px"><summary>Location &amp; time zone</summary>
+      <label>ZIP code (for sunrise and sunset)</label>
+      <div class="row"><input type="text" id="zip" inputmode="numeric" maxlength="5" placeholder="e.g. 10001"><button id="zipgo" style="flex:none">Set</button></div>
+      <label>…or latitude, longitude</label>
+      <div class="row"><input type="text" id="ll" placeholder="40.71, -74.01"><button id="llgo" style="flex:none">Set</button></div>
+      <label>Time zone</label>
+      <select id="tz"></select>
+    </details>
+  </div>
+  <div id="tlist"></div>
+  <button class="pri" id="tadd" style="width:calc(100% - 28px);margin:0 14px">Add timer</button>
+  <div class="card" id="tedit" style="display:none">
+    <h2 id="tetitle">New timer</h2>
+    <label>Name</label><input type="text" id="tname" maxlength="30" placeholder="Christmas on">
+    <label>When</label>
+    <div class="row seg" id="twhen"><button data-w="1" class="pri">Sunset</button><button data-w="2">Sunrise</button><button data-w="0">Time</button></div>
+    <div id="toffrow"><label>Offset</label><select id="toff"></select></div>
+    <div id="ttimerow" style="display:none"><label>Time</label><input type="time" id="ttime" value="23:00"></div>
+    <label>Days</label>
+    <div class="row seg" id="tdays"></div>
+    <label>Do this</label>
+    <select id="tact">
+      <option value="scene">Play a scene</option><option value="color">Show the color from the Color tab</option>
+      <option value="pattern">Show the pattern from the Pattern tab</option><option value="white">Warm white</option>
+      <option value="on">Turn on (last look)</option><option value="off">Turn off</option>
+    </select>
+    <div id="tscenerow"><label>Scene</label><select id="tscene"></select></div>
+    <div id="tbrirow"><label>Brightness <span id="tbv">100%</span></label><input type="range" id="tbri" min="1" max="100" value="100"></div>
+    <div class="row" style="margin-top:14px"><button id="tcancel">Cancel</button><button class="pri" id="tsave">Save timer</button></div>
+    <p class="hint" id="terr"></p>
+  </div>
+  </div>
+</div>
 
 <div class="card"><details><summary>Troubleshooting &amp; raw commands</summary>
   <label>Command ID for state commands</label>
@@ -161,19 +204,20 @@ const cks=a=>a.reduce((s,x)=>s+x,0)&0xff;
 const packHS=(h,s)=>{const v=((Math.round(h)%360)<<7)|Math.max(0,Math.min(100,Math.round(s)));return[(v>>8)&0xff,v&0xff]};
 
 // ---- commands (segment family, product 0xAA / Symphony_Line) ----
-function power(on){const p=[0x3B,on?0x23:0x24,0,0,0,0,0,0,0,0x32,0,0];p.push(cks(p));return send(p,cmdId,'power')}
-function colorEntries(list){ // list of [h,s] ; fills 20 entries
-  const n=20,p=[0xE1,0x03,0x00,n,0x00,0x00,n];
-  for(let i=0;i<n;i++){const [h,s]=list[i%list.length];p.push(0xA1,...packHS(h,s),st.bri)}
-  return send(p,cmdId,'state');
-}
-function white(){return send([0xE0,0x01,0x00,0xB1,0,0,0,0,st.bri,0,0,0x14,0,0],0x0A,'state')}
-function scene(id){
-  const s=DATA.scenes[id];
-  const p=[0xE1,0x01,0x00,st.bri,s.perform_mode,s.other_mode,+st.dir||s.direction,s.density??100,+$('spd').value,0x00,0xA1,0,0,0,s.palette.length];
-  for(const [a,b,c] of s.palette)p.push(0xA1,a,b,c);
-  return send(p,cmdId,'state');
-}
+// Payload builders (shared by the buttons and by schedules)
+const B={
+  power:on=>{const p=[0x3B,on?0x23:0x24,0,0,0,0,0,0,0,0x32,0,0];p.push(cks(p));return p},
+  colors:(list,bri)=>{const n=20,p=[0xE1,0x03,0x00,n,0x00,0x00,n];
+    for(let i=0;i<n;i++){const [h,s]=list[i%list.length];p.push(0xA1,...packHS(h,s),bri)}return p},
+  white:bri=>[0xE0,0x01,0x00,0xB1,0,0,0,0,bri,0,0,0x14,0,0],
+  scene:(id,bri,speed,dir)=>{const s=DATA.scenes[id];
+    const p=[0xE1,0x01,0x00,bri,s.perform_mode,s.other_mode,+dir||s.direction,s.density??100,speed,0x00,0xA1,0,0,0,s.palette.length];
+    for(const [a,b,c] of s.palette)p.push(0xA1,a,b,c);return p},
+};
+function power(on){return send(B.power(on),cmdId,'power')}
+function colorEntries(list){return send(B.colors(list,st.bri),cmdId,'state')}
+function white(){return send(B.white(st.bri),0x0A,'state')}
+function scene(id){return send(B.scene(id,st.bri,+$('spd').value,st.dir),cmdId,'state')}
 function music(m){
   const p=new Array(54).fill(0);
   const base='e1 05 01 64 08 00 00 64 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a1 00 00 00 06 a1 00 64 64 a1 96 64 64 a1 78 64 64 a1 5a 64 64 a1 3c 64 64 a1 1e 64 64'.split(' ').map(x=>parseInt(x,16));
@@ -294,7 +338,113 @@ $('rawgo').onclick=()=>{const b=$('raw').value.trim().split(/[\s,]+/).filter(Boo
 $('copy').onclick=()=>navigator.clipboard?.writeText($('log').textContent).then(()=>log('log copied'),()=>log('copy failed'));
 
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&dev&&!wr&&!userOff&&!linking){retry=0;scheduleRetry()}});
+// ---- timers (relay only) ----
+const TZS=[['Eastern','EST5EDT,M3.2.0,M11.1.0'],['Central','CST6CDT,M3.2.0,M11.1.0'],['Mountain','MST7MDT,M3.2.0,M11.1.0'],['Arizona','MST7'],['Pacific','PST8PDT,M3.2.0,M11.1.0'],['Alaska','AKST9AKDT,M3.2.0,M11.1.0'],['Hawaii','HST10']];
+const DAYN=['S','M','T','W','T','F','S'];
+let timers=[],editing=-1,tw=1,tdays=127;
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const clean=s=>String(s).replace(/[|^\n\r]/g,' ').trim();
+const fmtTime=m=>{const h=Math.floor(m/60),mm=m%60;return ((h+11)%12+1)+':'+String(mm).padStart(2,'0')+(h<12?' AM':' PM')};
+function daysText(d){if(d===127)return 'Every day';if(d===62)return 'Weekdays';if(d===65)return 'Weekends';return [0,1,2,3,4,5,6].filter(i=>d&(1<<i)).map(i=>['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][i]).join(', ')}
+function whenText(t){if(t.type===0)return fmtTime(t.mins);const b=t.type===1?'sunset':'sunrise';
+  if(!t.off)return 'At '+b;return Math.abs(t.off)+' min '+(t.off<0?'before ':'after ')+b}
+function actText(t){return {off:'Turn off',on:'Turn on',white:'Warm white',color:'Color',pattern:'Pattern',scene:(DATA.scenes[t.arg]||{}).name||'Scene'}[t.act]}
+function toLine(t){return [t.en?1:0,t.days,t.type,t.mins,t.off,[clean(t.name),t.act,t.arg||'',t.bri].join('^'),t.cmds].join('|')}
+function fromLine(l){const f=l.split('|');if(f.length<7)return null;const m=f[5].split('^');
+  return {en:f[0]==='1',days:+f[1],type:+f[2],mins:+f[3],off:+f[4],name:m[0]||'Timer',act:m[1]||'on',arg:m[2]||'',bri:+m[3]||100,cmds:f.slice(6).join('|')}}
+const hx=a=>a.map(x=>x.toString(16).padStart(2,'0')).join('');
+function buildCmds(act,arg,bri){
+  const on='0b:'+hx(B.power(true));
+  if(act==='off')return '0b:'+hx(B.power(false));
+  if(act==='on')return on;
+  if(act==='white')return on+';0a:'+hx(B.white(bri));
+  if(act==='scene')return on+';0b:'+hx(B.scene(arg,bri,50,0));
+  const list=arg.split(';').map(p=>p.split(',').map(Number));
+  return on+';0b:'+hx(B.colors(list,bri));
+}
+async function loadTimers(){
+  try{const r=await fetch('/api/schedules',{cache:'no-store'});timers=(await r.text()).split('\n').filter(Boolean).map(fromLine).filter(Boolean)}
+  catch(e){timers=[];log('could not load timers: '+errText(e))}
+  drawTimers();
+}
+async function saveTimers(){
+  const r=await fetch('/api/schedules',{method:'POST',headers:{'Content-Type':'text/plain'},body:timers.map(toLine).join('\n')});
+  const msg=await r.text();if(!r.ok)throw new Error(msg);log('timers '+msg);
+}
+function drawTimers(){
+  $('tlist').innerHTML=timers.length?timers.map((t,i)=>`<div class="card ${t.en?'':'off'}"><div class="trow">
+    <div class="tx"><b>${esc(t.name)}</b><span class="when">${esc(whenText(t))} · ${esc(daysText(t.days))}<br>${esc(actText(t))}${t.act!=='off'&&t.act!=='on'?' · '+t.bri+'%':''}</span></div>
+    <button data-a="tog" data-i="${i}" class="${t.en?'pri':''}">${t.en?'On':'Off'}</button></div>
+    <div class="row" style="margin-top:10px"><button data-a="run" data-i="${i}">Run now</button><button data-a="edit" data-i="${i}">Edit</button><button data-a="del" data-i="${i}">Delete</button></div></div>`).join('')
+    :'<div class="card"><p class="hint" style="margin:0">No timers yet. A good start: Candy Cane at sunset, off at 11 PM.</p></div>';
+}
+$('tlist').onclick=async e=>{const b=e.target.closest('button');if(!b)return;const i=+b.dataset.i,a=b.dataset.a;
+  try{
+    if(a==='tog'){timers[i].en=!timers[i].en;await saveTimers();drawTimers()}
+    else if(a==='del'){if(b.dataset.sure){timers.splice(i,1);await saveTimers();drawTimers()}else{b.dataset.sure=1;b.textContent='Tap to confirm'}}
+    else if(a==='run'){await fetch('/api/schedules/run?i='+i,{method:'POST'});b.textContent='Sent';setTimeout(()=>b.textContent='Run now',1500)}
+    else if(a==='edit')openEditor(i);
+  }catch(err){log('timer error: '+errText(err));alertBox(errText(err))}
+};
+function alertBox(m){$('terr').textContent=m}
+function setWhen(w){tw=w;document.querySelectorAll('#twhen button').forEach(b=>b.classList.toggle('pri',+b.dataset.w===w));
+  $('toffrow').style.display=w?'block':'none';$('ttimerow').style.display=w?'none':'block'}
+function drawDays(){$('tdays').innerHTML=DAYN.map((d,i)=>`<button data-d="${i}" class="${tdays&(1<<i)?'pri':''}">${d}</button>`).join('')}
+function syncAct(){const a=$('tact').value;$('tscenerow').style.display=a==='scene'?'block':'none';$('tbrirow').style.display=(a==='off'||a==='on')?'none':'block'}
+function openEditor(i){
+  editing=i;const t=i>=0?timers[i]:{name:'',type:1,mins:1380,off:0,days:127,act:'scene',arg:'c1',bri:100};
+  $('tetitle').textContent=i>=0?'Edit timer':'New timer';$('tname').value=t.name;setWhen(t.type);
+  $('toff').value=String(t.off);$('ttime').value=String(Math.floor(t.mins/60)).padStart(2,'0')+':'+String(t.mins%60).padStart(2,'0');
+  tdays=t.days;drawDays();$('tact').value=t.act;if(t.act==='scene')$('tscene').value=t.arg;
+  $('tbri').value=t.bri;$('tbv').textContent=t.bri+'%';syncAct();alertBox('');
+  $('tedit').style.display='block';$('tadd').style.display='none';$('tedit').scrollIntoView({behavior:'smooth'});
+}
+function closeEditor(){$('tedit').style.display='none';$('tadd').style.display='block';editing=-1}
+$('toff').innerHTML=[-120,-90,-60,-45,-30,-15,0,15,30,45,60,90,120].map(v=>`<option value="${v}">${v===0?'Right at that time':Math.abs(v)+' min '+(v<0?'before':'after')}</option>`).join('');
+$('tscene').innerHTML=scenes.map(([id,s])=>`<option value="${id}">${esc(s.name)}${s.xmas?' 🎄':''}</option>`).join('');
+$('tz').innerHTML=TZS.map(([n,v])=>`<option value="${v}">${n}</option>`).join('');
+$('twhen').onclick=e=>{const w=e.target.dataset.w;if(w!=null)setWhen(+w)};
+$('tdays').onclick=e=>{const d=e.target.dataset.d;if(d==null)return;tdays^=(1<<d);drawDays()};
+$('tact').onchange=syncAct;$('tbri').oninput=e=>$('tbv').textContent=e.target.value+'%';
+$('tadd').onclick=()=>openEditor(-1);$('tcancel').onclick=closeEditor;
+$('tsave').onclick=async()=>{
+  const act=$('tact').value,bri=+$('tbri').value;
+  let arg='';
+  if(act==='scene')arg=$('tscene').value;
+  else if(act==='color')arg=st.hue+','+st.sat;
+  else if(act==='pattern'){if(!st.pattern.length){alertBox('Make a pattern on the Pattern tab first.');return}arg=st.pattern.map(p=>p.join(',')).join(';')}
+  if(!tdays){alertBox('Pick at least one day.');return}
+  const [hh,mm]=$('ttime').value.split(':').map(Number);
+  const t={en:true,days:tdays,type:tw,mins:tw?0:(hh*60+mm)||0,off:tw?+$('toff').value:0,act,arg,bri,
+    name:clean($('tname').value)||(tw===0?fmtTime(hh*60+mm):(tw===1?'Sunset':'Sunrise'))+' · '+actText({act,arg})};
+  if(tw&&!clockInfo.hasLocation){alertBox('Set your ZIP code under "Location & time zone" first.');$('locbox').open=true;return}
+  t.cmds=buildCmds(act,arg,bri);
+  const before=timers.slice();
+  if(editing>=0){t.en=timers[editing].en;timers[editing]=t}else timers.push(t);
+  try{await saveTimers();closeEditor();drawTimers()}catch(err){timers=before;alertBox('Could not save: '+errText(err))}
+};
+let clockInfo={};
+function drawClock(c){clockInfo=c;
+  if(!c.synced){$('clock').textContent='The relay is still getting the time from the internet…';return}
+  let s='Relay time: '+c.now;
+  if(c.hasLocation)s+=' · Sunrise '+fmtTime(...[c.sunrise].map(x=>{const[a,b]=x.split(':');return +a*60+ +b}))+' · Sunset '+fmtTime(...[c.sunset].map(x=>{const[a,b]=x.split(':');return +a*60+ +b}));
+  else{s+=' · Set your ZIP code for sunset timers';$('locbox').open=true}
+  $('clock').textContent=s;$('tz').value=c.tz;
+}
+async function loadClock(){try{drawClock(await (await fetch('/api/clock',{cache:'no-store'})).json())}catch(e){$('clock').textContent='Could not read the relay clock'}}
+async function setLoc(params){
+  try{const r=await fetch('/api/location',{method:'POST',body:new URLSearchParams(params)});if(!r.ok)throw new Error(await r.text());drawClock(await r.json())}
+  catch(e){$('clock').textContent='Could not save: '+errText(e)}
+}
+$('zipgo').onclick=async()=>{const z=$('zip').value.trim();if(!/^\d{5}$/.test(z)){$('clock').textContent='Enter a 5-digit ZIP code';return}
+  try{const r=await fetch('https://api.zippopotam.us/us/'+z);if(!r.ok)throw new Error('ZIP not found');const j=await r.json();
+    const p=j.places[0];await setLoc({lat:p.latitude,lon:p.longitude});log('location set to '+p['place name']+', '+p['state abbreviation'])}
+  catch(e){$('clock').textContent='Could not look up that ZIP ('+errText(e)+'). Enter latitude, longitude instead.'}};
+$('llgo').onclick=()=>{const m=$('ll').value.split(',').map(x=>parseFloat(x));if(m.length!==2||m.some(isNaN)){$('clock').textContent='Enter it like 40.71, -74.01';return}setLoc({lat:m[0],lon:m[1]})};
+$('tz').onchange=()=>setLoc({tz:$('tz').value});
+
 if(RELAY){
+  $('norelay').style.display='none';$('tmain').style.display='block';loadClock();loadTimers();setInterval(()=>{if(!document.hidden&&$('p-timers').classList.contains('act'))loadClock()},30000);
   $('conn').style.display='none';$('showall').parentElement.style.display='none';
   const poll=async()=>{try{const s=await (await withTimeout(fetch('/api/status'),4000)).json();
       status(s.ble?('Relay connected to '+s.name+(s.rssi?' ('+s.rssi+' dBm)':'')):'Relay online, looking for the lights…',s.ble)}
