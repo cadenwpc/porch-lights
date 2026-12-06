@@ -8,6 +8,7 @@
 // Connect to it with a phone and pick your home Wi-Fi.
 
 #include <Arduino.h>
+#include <stdarg.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <WiFiManager.h>
@@ -20,6 +21,8 @@
 #include "porch_sched.h"
 #include <Preferences.h>
 #include <time.h>
+#include <HTTPUpdate.h>
+#include <WiFiClientSecure.h>
 
 // ---- settings -------------------------------------------------------------
 static const char* HOSTNAME   = "porchlights";            // http://porchlights.local
@@ -27,6 +30,8 @@ static const char* TARGET_MAC = "08:65:f0:75:df:1f";      // from the SurpLife a
 static const char* SVC_UUID   = "ffff";
 static const char* WR_UUID    = "ff01";
 static const char* NT_UUID    = "ff02";
+static const char* OTA_URL    = "https://cadenwpc.github.io/porch-lights/flash/app.bin";
+static const char* FW_BUILD   = __DATE__ " " __TIME__;
 static const char* DEFAULT_TZ = "EST5EDT,M3.2.0,M11.1.0"; // US Eastern; changeable in the app
 
 // ---- shared state ---------------------------------------------------------
@@ -44,7 +49,16 @@ static String bleAddr = "";
 static NimBLEClient* client = nullptr;
 static NimBLERemoteCharacteristic* wr = nullptr;
 static uint8_t seqNo = 0;
-static uint32_t notes = 0, writes = 0, connects = 0;
+static uint32_t notes = 0, writes = 0, connects = 0, attempts = 0, scans = 0, failsInRow = 0;
+static char lastErr[120] = "";
+static void setErr(const char* fmt, ...) {
+  char b[120]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+  memcpy(lastErr, b, sizeof(b));  // whole-buffer copy; readers only ever see a terminated string
+  Serial.printf("BLE: %s\n", b);
+}
+static volatile int seenRssi = 0;
+static TaskHandle_t bleTaskHandle = nullptr;
+
 
 // What the lights are showing, so Alexa brightness changes can re-send it.
 enum Mode : uint8_t { M_COLOR, M_WHITE, M_SCENE };
@@ -128,6 +142,7 @@ static bool findAndConnect() {
   sc->setWindow(99);
   Serial.println("BLE: scanning...");
   NimBLEScanResults res = sc->start(6, false);
+  scans++;
 
   int best = -1, bestScore = -10000;
   for (int i = 0; i < res.getCount(); i++) {
@@ -141,25 +156,32 @@ static bool findAndConnect() {
     score += d.getRSSI();
     if (score > bestScore) { bestScore = score; best = i; }
   }
-  if (best < 0) { sc->clearResults(); Serial.println("BLE: lights not found"); return false; }
+  if (best < 0) { sc->clearResults(); seenRssi = 0; setErr("lights not seen in scan (out of range or unpowered?)"); return false; }
 
   NimBLEAdvertisedDevice d = res.getDevice(best);
+  seenRssi = d.getRSSI();
+  attempts++;
   bleName = d.getName().c_str();
   bleAddr = d.getAddress().toString().c_str();
   Serial.printf("BLE: connecting to %s (%s) rssi %d\n", bleName.c_str(), bleAddr.c_str(), d.getRSSI());
   bool ok = client->connect(&d, true);
   sc->clearResults();
-  if (!ok) { Serial.println("BLE: connect failed"); return false; }
+  if (!ok) {
+    int e = client->getLastError();
+    setErr("connect failed (code %d%s, signal %d dBm)", e, e == 13 ? " timed out" : "", (int)seenRssi);
+    return false;
+  }
 
   NimBLERemoteService* svc = client->getService(SVC_UUID);
-  if (!svc) { Serial.println("BLE: service ffff missing"); client->disconnect(); return false; }
+  if (!svc) { setErr("connected, but light service ffff missing"); client->disconnect(); return false; }
   NimBLERemoteCharacteristic* w = svc->getCharacteristic(WR_UUID);
   NimBLERemoteCharacteristic* nt = svc->getCharacteristic(NT_UUID);
-  if (!w || !nt) { Serial.println("BLE: characteristics missing"); client->disconnect(); return false; }
+  if (!w || !nt) { setErr("connected, but characteristics missing"); client->disconnect(); return false; }
   if (nt->canNotify()) nt->subscribe(true, onNotify);  // the controller wants notifications on before commands
   wr = w;
   bleUp = true;
   connects++;
+  lastErr[0] = 0;
   Serial.println("BLE: ready");
   return true;
 }
@@ -175,8 +197,19 @@ static void bleTask(void*) {
   for (;;) {
     if (!bleUp || !client->isConnected()) {
       bleUp = false; wr = nullptr;
-      if (findAndConnect()) backoff = 1000;
-      else { vTaskDelay(pdMS_TO_TICKS(backoff)); backoff = min<uint32_t>(backoff * 2, 30000); }
+      if (findAndConnect()) { backoff = 1000; failsInRow = 0; }
+      else {
+        // After repeated failures start over with a brand-new client; a stale one can wedge.
+        if (++failsInRow % 3 == 0) {
+          Serial.println("BLE: recreating client");
+          if (client->isConnected()) client->disconnect();
+          NimBLEDevice::deleteClient(client);
+          client = NimBLEDevice::createClient();
+          client->setClientCallbacks(&clientCB, false);
+          client->setConnectTimeout(10);
+        }
+        vTaskDelay(pdMS_TO_TICKS(backoff)); backoff = min<uint32_t>(backoff * 2, 20000);
+      }
       continue;
     }
     Cmd c;
@@ -382,6 +415,28 @@ static void handleRunSchedule() {
   server.send(200, "text/plain", "ok");
 }
 
+// ---- updates over Wi-Fi ----------------------------------------------------
+static volatile bool otaRequested = false;
+static String otaResult = "";
+
+static void doOta() {
+  Serial.println("OTA: starting");
+  otaResult = "updating";
+  if (bleTaskHandle) vTaskSuspend(bleTaskHandle);  // free the radio and memory for the download
+  if (client && client->isConnected()) client->disconnect();
+  bleUp = false;
+  delay(500);
+  WiFiClientSecure tls;
+  tls.setInsecure();
+  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(true);
+  t_httpUpdate_return r = httpUpdate.update(tls, OTA_URL);
+  if (r == HTTP_UPDATE_FAILED) otaResult = "update failed: " + httpUpdate.getLastErrorString();
+  else if (r == HTTP_UPDATE_NO_UPDATES) otaResult = "no update available";
+  Serial.println("OTA: " + otaResult);
+  if (bleTaskHandle) vTaskResume(bleTaskHandle);
+}
+
 // ---- web ------------------------------------------------------------------
 static int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -407,11 +462,12 @@ static void handleSend() {
 }
 
 static void handleStatus() {
-  char js[300];
+  char js[700];
   snprintf(js, sizeof(js),
-           "{\"ble\":%s,\"name\":\"%s\",\"addr\":\"%s\",\"rssi\":%d,\"wifi_rssi\":%d,\"ip\":\"%s\",\"writes\":%u,\"notes\":%u,\"connects\":%u,\"uptime\":%lu}",
-           bleUp ? "true" : "false", bleName.c_str(), bleAddr.c_str(), bleUp ? bleRssi : 0, WiFi.RSSI(),
-           WiFi.localIP().toString().c_str(), writes, notes, connects, millis() / 1000);
+           "{\"ble\":%s,\"name\":\"%s\",\"addr\":\"%s\",\"rssi\":%d,\"seen_rssi\":%d,\"wifi_rssi\":%d,\"ip\":\"%s\",\"writes\":%u,\"notes\":%u,\"connects\":%u,\"attempts\":%u,\"scans\":%u,\"last_error\":\"%s\",\"ota\":\"%s\",\"build\":\"%s\",\"heap\":%u,\"uptime\":%lu}",
+           bleUp ? "true" : "false", bleName.c_str(), bleAddr.c_str(), bleUp ? bleRssi : 0, (int)seenRssi, WiFi.RSSI(),
+           WiFi.localIP().toString().c_str(), writes, notes, connects, attempts, scans, lastErr, otaResult.c_str(), FW_BUILD,
+           (unsigned)ESP.getFreeHeap(), millis() / 1000);
   server.send(200, "application/json", js);
 }
 
@@ -444,7 +500,7 @@ void setup() {
   MDNS.begin(HOSTNAME);
   MDNS.addService("http", "tcp", 80);
 
-  xTaskCreatePinnedToCore(bleTask, "ble", 8192, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(bleTask, "ble", 8192, nullptr, 1, &bleTaskHandle, 0);
 
   server.on("/", HTTP_GET, handleIndex);
   server.on("/api/send", HTTP_POST, handleSend);
@@ -454,6 +510,10 @@ void setup() {
   server.on("/api/schedules", HTTP_GET, handleGetSchedules);
   server.on("/api/schedules", HTTP_POST, handleSetSchedules);
   server.on("/api/schedules/run", HTTP_POST, handleRunSchedule);
+  server.on("/api/update", HTTP_POST, []() {
+    otaRequested = true;
+    server.send(200, "text/plain", "Updating. The relay will download the new version and restart in about a minute.");
+  });
   server.on("/api/reset-wifi", HTTP_POST, []() {
     server.send(200, "text/plain", "Wi-Fi settings cleared, restarting into setup mode");
     delay(500);
@@ -476,6 +536,7 @@ void setup() {
 void loop() {
   espalexa.loop();  // also services the web server
   schedTick();
+  if (otaRequested) { otaRequested = false; doOta(); }
   static uint32_t lastWifi = 0;
   if (WiFi.status() != WL_CONNECTED && millis() - lastWifi > 30000) {
     lastWifi = millis();
