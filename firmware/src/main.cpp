@@ -230,6 +230,14 @@ static void bleTask(void*) {
 }
 
 // ---- Alexa ----------------------------------------------------------------
+// "Looks" are the Alexa switches besides Porch Lights: the scenes, then Warm White, then Christmas Colors.
+static const int LOOK_WHITE = SCENE_COUNT, LOOK_XMAS = SCENE_COUNT + 1, LOOK_COUNT = SCENE_COUNT + 2;
+static EspalexaDevice* lookDevs[LOOK_COUNT] = {};
+
+static void looksOffExcept(int keep) {
+  for (int i = 0; i < LOOK_COUNT; i++) if (i != keep && lookDevs[i]) lookDevs[i]->setValue(0);
+}
+
 static void onMainLight(EspalexaDevice* d) {
   if (!d->getState()) { cmdPower(false); looksOffExcept(-1); return; }
   lastBri = clampPct(d->getPercent());
@@ -237,6 +245,7 @@ static void onMainLight(EspalexaDevice* d) {
   cmdPower(true);
   if (p == EspalexaDeviceProperty::ct) {
     lastMode = M_WHITE;
+    looksOffExcept(-1);
   } else if (p == EspalexaDeviceProperty::hs || p == EspalexaDeviceProperty::xy) {
     uint16_t h; uint8_t s;
     rgbToHs(d->getR(), d->getG(), d->getB(), h, s);
@@ -244,14 +253,6 @@ static void onMainLight(EspalexaDevice* d) {
     looksOffExcept(-1);  // a plain color replaces any scene
   }
   reapply();
-}
-
-// "Looks" are the Alexa switches besides Porch Lights: the scenes, then Warm White, then Christmas Colors.
-static const int LOOK_WHITE = SCENE_COUNT, LOOK_XMAS = SCENE_COUNT + 1, LOOK_COUNT = SCENE_COUNT + 2;
-static EspalexaDevice* lookDevs[LOOK_COUNT] = {};
-
-static void looksOffExcept(int keep) {
-  for (int i = 0; i < LOOK_COUNT; i++) if (i != keep && lookDevs[i]) lookDevs[i]->setValue(0);
 }
 
 static void onLook(int idx, uint8_t value) {
@@ -268,7 +269,6 @@ static void onLook(int idx, uint8_t value) {
   else { lastMode = M_SCENE; lastScene = idx; cmdScene(idx, lastBri); }
   looksOffExcept(idx);  // only the look that's playing shows as on
   if (mainDev) mainDev->setPercent(lastBri);
-}
 }
 
 // ---- clock & schedules ----------------------------------------------------
